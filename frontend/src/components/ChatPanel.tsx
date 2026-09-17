@@ -85,10 +85,12 @@ export default function ChatPanel({ project, onOpen }: ChatPanelProps) {
         controller.signal,
       )
     } catch (error) {
+      // 用户主动点「停止」会以 AbortError 结束，不是故障，别报成错误
+      const aborted = error instanceof DOMException && error.name === 'AbortError'
       updateLast((message) => ({
         ...message,
-        text: message.text || `请求失败：${errMessage(error)}`,
-        error: true,
+        text: message.text || (aborted ? '已停止生成' : `请求失败：${errMessage(error)}`),
+        error: !aborted,
       }))
     } finally {
       if (abortRef.current === controller) abortRef.current = null

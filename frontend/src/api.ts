@@ -457,33 +457,36 @@ export async function sendChat(
   handlers: ChatHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
-  let fallbackToMock = !MOCK_ALLOWED
-  if (MOCK_ALLOWED) {
-    try {
-      const response = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-        body: JSON.stringify({ project, question }),
-        signal,
-      })
-      if (response.ok && response.body) {
-        setMockActive(false)
-        await readSSE(response.body, handlers, signal)
-        return
-      }
-      // 5xx / 代理不可达 → 走 mock；4xx 是真实业务错误，直接抛。
-      fallbackToMock = response.status >= 500
-      if (!fallbackToMock) {
-        throw new ApiError(response.status, `请求失败：HTTP ${response.status} /api/chat`)
-      }
-    } catch (error) {
-      if (error instanceof ApiError) throw error
-      if (!isNetworkError(error)) throw error
-      fallbackToMock = true
-    }
+  // 真实请求任何环境下都要发出去；MOCK_ALLOWED 只决定「失败后能否回退 mock」，
+  // 不能用来决定「是否请求」——否则生产构建会静默走 mock，答案看着正常但不是 LLM 产的。
+  let response: Response | null = null
+  try {
+    response = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({ project, question }),
+      signal,
+    })
+  } catch (error) {
+    // fetch 本身失败：网络不可达，或 Nginx 反代的目标 api-svc 不可达
+    if (!MOCK_ALLOWED || !isNetworkError(error)) throw error
   }
 
-  if (!fallbackToMock) throw new ApiError(500, '问答服务不可用')
+  if (response) {
+    if (response.ok && response.body) {
+      setMockActive(false)
+      // 已经进入流式读取就不再回退 mock：半截真实回答后面接一段 mock 会更难排查
+      await readSSE(response.body, handlers, signal)
+      return
+    }
+    // 4xx 是真实业务错误，直接抛；5xx 视为服务不可用，仅开发态允许回退
+    if (response.status < 500) {
+      throw new ApiError(response.status, `请求失败：HTTP ${response.status} /api/chat`)
+    }
+    if (!MOCK_ALLOWED) {
+      throw new ApiError(response.status, `问答服务不可用：HTTP ${response.status} /api/chat`)
+    }
+  }
 
   setMockActive(true)
   await mockChatStream(question, handlers, signal)
