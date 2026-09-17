@@ -794,10 +794,35 @@ code {
 }
 
 /* -------------------------------- 图谱 ------------------------------ */
+/* 整幅图谱占满中栏：头部一行状态，画布吃掉剩余高度并按 viewBox 等比缩放 */
+
+.graph {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100%;
+}
+
+.graph-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.graph-hover {
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 
 .graph-svg {
+  flex: 1;
   width: 100%;
-  height: auto;
+  min-height: 320px;
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -808,17 +833,46 @@ code {
   stroke-width: 1;
 }
 
+.graph-edge.is-active {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.graph-edge.is-dim {
+  opacity: 0.12;
+}
+
 .graph-node {
   cursor: pointer;
 }
 
+.graph-node circle {
+  stroke: #fff;
+  stroke-width: 2;
+}
+
 .graph-node text {
-  font-size: 11px;
+  font-size: 12px;
   fill: var(--muted);
 }
 
-.graph-node:hover text {
+.graph-node:hover text,
+.graph-node.is-active text {
   fill: var(--accent);
+  font-weight: 600;
+}
+
+/* 悬停时淡化非邻居节点，边比节点密得多时靠这一步区分 */
+.graph-node.is-dim {
+  opacity: 0.25;
+}
+
+.legend-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
 }
 
 @media (max-width: 1200px) {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   errMessage,
   getGraph,
@@ -15,12 +15,15 @@ import {
   type Project,
 } from './api'
 import ChatPanel from './components/ChatPanel'
+import { GraphCanvas, GraphNodeList } from './components/GraphPanel'
 import IngestPanel from './components/IngestPanel'
 import KnowledgeTree from './components/KnowledgeTree'
 import PageView from './components/PageView'
 import SearchPanel from './components/SearchPanel'
 
 type LeftTab = 'tree' | 'search' | 'ingest' | 'graph'
+/** 中栏展示什么：页面详情，或整幅知识图谱。 */
+type CenterView = 'page' | 'graph'
 
 const TABS: Array<{ key: LeftTab; label: string }> = [
   { key: 'tree', label: '知识树' },
@@ -28,112 +31,6 @@ const TABS: Array<{ key: LeftTab; label: string }> = [
   { key: 'ingest', label: '导入' },
   { key: 'graph', label: '图谱' },
 ]
-
-const TYPE_COLORS: Record<string, string> = {
-  overview: '#2563eb',
-  entity: '#0f766e',
-  concept: '#7c3aed',
-  source: '#b45309',
-  synthesis: '#be123c',
-  comparison: '#0369a1',
-}
-
-const GRAPH_SIZE = 560
-const GRAPH_RADIUS = 205
-
-function shorten(text: string, max = 9): string {
-  const value = text.trim()
-  return value.length > max ? `${value.slice(0, max)}…` : value
-}
-
-/** 图谱占位视图：等距圆环布局 + SVG 画节点与边，不引入图布局库。 */
-function GraphView({ project, onOpen }: { project: string; onOpen: (path: string) => void }) {
-  const [graph, setGraph] = useState<GraphData | null>(null)
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    let alive = true
-    getGraph(project)
-      .then((data) => {
-        if (!alive) return
-        setGraph(data)
-        setError(null)
-      })
-      .catch((err) => {
-        if (alive) setError(errMessage(err))
-      })
-    return () => {
-      alive = false
-    }
-  }, [project])
-
-  const layout = useMemo(() => {
-    if (!graph) return []
-    const center = GRAPH_SIZE / 2
-    const total = Math.max(1, graph.nodes.length)
-    return graph.nodes.map((node, index) => {
-      const angle = (2 * Math.PI * index) / total - Math.PI / 2
-      return {
-        node,
-        x: center + GRAPH_RADIUS * Math.cos(angle),
-        y: center + GRAPH_RADIUS * Math.sin(angle),
-      }
-    })
-  }, [graph])
-
-  if (error) return <p className="error-text">图谱加载失败：{error}</p>
-  if (!graph) return <p className="empty">正在加载图谱…</p>
-  if (graph.nodes.length === 0) return <p className="empty">暂无图谱数据。</p>
-
-  const positions = new Map(layout.map((item) => [item.node.id, item]))
-  const communities = new Set(graph.nodes.map((node) => node.community))
-
-  return (
-    <div className="graph">
-      <p className="muted">
-        {graph.nodes.length} 个节点 · {graph.edges.length} 条边 · {communities.size} 个社区
-      </p>
-      <svg
-        viewBox={`0 0 ${GRAPH_SIZE} ${GRAPH_SIZE}`}
-        className="graph-svg"
-        role="img"
-        aria-label="知识图谱"
-      >
-        {graph.edges.map((edge, index) => {
-          const from = positions.get(edge.from)
-          const to = positions.get(edge.to)
-          if (!from || !to) return null
-          return (
-            <line
-              key={index}
-              className="graph-edge"
-              x1={from.x}
-              y1={from.y}
-              x2={to.x}
-              y2={to.y}
-            />
-          )
-        })}
-        {layout.map(({ node, x, y }) => (
-          <g
-            key={node.id}
-            className="graph-node"
-            onClick={() => onOpen(node.path)}
-            role="button"
-            tabIndex={0}
-          >
-            <title>{`${node.title}（${node.path}）`}</title>
-            <circle cx={x} cy={y} r={9} fill={TYPE_COLORS[node.type] ?? '#475569'} />
-            <text x={x} y={y - 15} textAnchor="middle">
-              {shorten(node.title)}
-            </text>
-          </g>
-        ))}
-      </svg>
-      <p className="muted">点击节点可在中栏打开对应页面。</p>
-    </div>
-  )
-}
 
 export default function App() {
   const [mockMode, setMockMode] = useState(isMockActive())
@@ -144,6 +41,10 @@ export default function App() {
   const [pagesLoading, setPagesLoading] = useState(true)
   const [pagesError, setPagesError] = useState<string | null>(null)
   const [tab, setTab] = useState<LeftTab>('tree')
+  const [centerView, setCenterView] = useState<CenterView>('page')
+  const [graph, setGraph] = useState<GraphData | null>(null)
+  const [graphLoading, setGraphLoading] = useState(false)
+  const [graphError, setGraphError] = useState<string | null>(null)
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   const [page, setPage] = useState<PageContent | null>(null)
   const [pageLoading, setPageLoading] = useState(false)
@@ -190,8 +91,28 @@ export default function App() {
     void loadPages()
   }, [loadPages])
 
+  const loadGraph = useCallback(async () => {
+    setGraphLoading(true)
+    setGraphError(null)
+    try {
+      setGraph(await getGraph(project))
+    } catch (err) {
+      setGraph(null)
+      setGraphError(errMessage(err))
+    } finally {
+      setGraphLoading(false)
+    }
+  }, [project])
+
+  // 图谱只在真正要看时才拉取；若正停留在图谱页时切换项目，loadGraph 换引用会再拉一次
+  useEffect(() => {
+    if (tab !== 'graph') return
+    void loadGraph()
+  }, [tab, loadGraph])
+
   const openPage = useCallback(
     async (path: string) => {
+      setCenterView('page')
       setSelectedPath(path)
       setPageLoading(true)
       setPageError(null)
@@ -212,11 +133,25 @@ export default function App() {
     [project],
   )
 
+  const selectTab = (key: LeftTab) => {
+    setTab(key)
+    // 「图谱」在中栏整幅展示；其余 Tab 都是「挑一页来看」的入口，顺便切回页面视图避免上下文错位
+    setCenterView(key === 'graph' ? 'graph' : 'page')
+  }
+
   const changeProject = (value: string) => {
     setProject(value)
     setSelectedPath(null)
     setPage(null)
     setPageError(null)
+  }
+
+  /** 图谱的「加载中 / 失败 / 空」三态左右两栏都要处理，抽出来避免重复。 */
+  const renderGraph = (ready: (data: GraphData) => ReactNode) => {
+    if (graphLoading) return <p className="empty">正在加载图谱…</p>
+    if (graphError) return <p className="error-text">图谱加载失败：{graphError}</p>
+    if (!graph || graph.nodes.length === 0) return <p className="empty">暂无图谱数据。</p>
+    return ready(graph)
   }
 
   const projectOptions = projects.length > 0 ? projects : [{ id: 'default', name: 'default' }]
@@ -262,7 +197,7 @@ export default function App() {
                 key={item.key}
                 type="button"
                 className={`tab${tab === item.key ? ' is-active' : ''}`}
-                onClick={() => setTab(item.key)}
+                onClick={() => selectTab(item.key)}
               >
                 {item.label}
               </button>
@@ -279,18 +214,22 @@ export default function App() {
               ))}
             {tab === 'search' && <SearchPanel project={project} onOpen={openPage} />}
             {tab === 'ingest' && <IngestPanel project={project} onChanged={loadPages} />}
-            {tab === 'graph' && <GraphView project={project} onOpen={openPage} />}
+            {tab === 'graph' && renderGraph((data) => <GraphNodeList graph={data} onOpen={openPage} />)}
           </div>
         </aside>
 
         <section className="col col-center">
-          <PageView
-            page={page}
-            pages={pages}
-            loading={pageLoading}
-            error={pageError}
-            onOpen={openPage}
-          />
+          {centerView === 'graph' ? (
+            renderGraph((data) => <GraphCanvas graph={data} onOpen={openPage} />)
+          ) : (
+            <PageView
+              page={page}
+              pages={pages}
+              loading={pageLoading}
+              error={pageError}
+              onOpen={openPage}
+            />
+          )}
         </section>
 
         <aside className="col col-right">
