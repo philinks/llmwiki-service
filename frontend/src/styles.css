@@ -615,6 +615,14 @@ code {
   gap: 8px;
 }
 
+/* URL 导入的来源：原文链接可能很长，单独一行并允许折行 */
+.source-origin {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--accent);
+  word-break: break-all;
+}
+
 .page-footer {
   font-size: 12px;
   border-top: 1px solid var(--border);

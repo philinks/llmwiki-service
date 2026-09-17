@@ -12,6 +12,7 @@ import {
   mockChat,
   mockGraph,
   mockHealth,
+  mockImportResult,
   mockJobs,
   mockPageContent,
   mockPages,
@@ -120,6 +121,8 @@ export interface SourceItem {
   docType: string
   status: string
   sizeBytes: number
+  // 仅「粘贴 URL 导入」的来源有值，前端据此显示可点击的原文链接
+  originUrl?: string | null
   createdAt: string
 }
 
@@ -139,6 +142,11 @@ export interface UploadResult {
   sourceId: string
   jobId: string
   path: string
+}
+
+export interface UrlImportResult extends UploadResult {
+  title: string
+  url: string
 }
 
 export interface OkResult {
@@ -232,6 +240,21 @@ function isNetworkError(error: unknown): boolean {
   return error instanceof TypeError
 }
 
+/**
+ * 读取后端错误体里的 { error: { message } }。
+ * 4xx 多半是可解释的业务拒绝（例如 URL 抓取失败的具体原因），
+ * 透出后端文案比只显示 HTTP 状态码有用得多。
+ */
+async function readErrorMessage(response: Response): Promise<string | null> {
+  try {
+    const body = (await response.json()) as { error?: { message?: string } }
+    const message = body?.error?.message
+    return typeof message === 'string' && message.trim() !== '' ? message : null
+  } catch {
+    return null
+  }
+}
+
 /** 统一请求：失败时按需回退 mock。 */
 async function request<T>(url: string, init: RequestInit, fallback: () => T): Promise<T> {
   try {
@@ -241,7 +264,8 @@ async function request<T>(url: string, init: RequestInit, fallback: () => T): Pr
         setMockActive(true)
         return fallback()
       }
-      throw new ApiError(response.status, `请求失败：HTTP ${response.status} ${url}`)
+      const message = await readErrorMessage(response)
+      throw new ApiError(response.status, message ?? `请求失败：HTTP ${response.status} ${url}`)
     }
     const data = (await response.json()) as T
     if (MOCK_ALLOWED) setMockActive(false)
@@ -330,6 +354,19 @@ export function uploadSource(file: File, project: string, path?: string): Promis
   if (path) form.append('path', path)
   return request('/api/sources', { method: 'POST', body: form }, () =>
     mockUploadResult(file.name, path),
+  )
+}
+
+/** 粘贴文章 URL 导入：由后端抓取网页、转 Markdown 后走同一条 ingest 链路。 */
+export function importSourceUrl(url: string, project: string, path?: string): Promise<UrlImportResult> {
+  return request(
+    '/api/sources/url',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, project, path }),
+    },
+    () => mockImportResult(url, path),
   )
 }
 

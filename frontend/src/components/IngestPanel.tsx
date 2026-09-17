@@ -6,6 +6,7 @@ import {
   formatTime,
   getJobs,
   getSources,
+  importSourceUrl,
   retryJob,
   uploadSource,
   type JobItem,
@@ -42,7 +43,9 @@ export default function IngestPanel({ project, onChanged }: IngestPanelProps) {
   const [jobs, setJobs] = useState<JobItem[]>([])
   const [file, setFile] = useState<File | null>(null)
   const [targetPath, setTargetPath] = useState('')
+  const [articleUrl, setArticleUrl] = useState('')
   const [busy, setBusy] = useState(false)
+  const [urlBusy, setUrlBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   const aliveRef = useRef(true)
@@ -99,6 +102,25 @@ export default function IngestPanel({ project, onChanged }: IngestPanelProps) {
     }
   }
 
+  // URL 导入：抓取在服务端完成（可能耗时十几秒），失败原因由后端返回并直接展示
+  const submitUrl = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const url = articleUrl.trim()
+    if (!url || urlBusy) return
+    setUrlBusy(true)
+    setError(null)
+    try {
+      await importSourceUrl(url, project)
+      setArticleUrl('')
+      await Promise.all([refreshSources(), refreshJobs()])
+      onChanged()
+    } catch (err) {
+      setError(errMessage(err))
+    } finally {
+      if (aliveRef.current) setUrlBusy(false)
+    }
+  }
+
   const act = async (id: string, action: 'retry' | 'cancel') => {
     setError(null)
     try {
@@ -132,6 +154,21 @@ export default function IngestPanel({ project, onChanged }: IngestPanelProps) {
         </label>
         <button type="submit" className="primary" disabled={!file || busy}>
           {busy ? '上传中' : '上传并 ingest'}
+        </button>
+      </form>
+
+      <form className="upload-form" onSubmit={submitUrl}>
+        <label className="field">
+          <span>或粘贴文章 URL（服务端抓取正文后 ingest）</span>
+          <input
+            type="text"
+            value={articleUrl}
+            placeholder="https://example.com/article"
+            onChange={(event) => setArticleUrl(event.target.value)}
+          />
+        </label>
+        <button type="submit" className="primary" disabled={!articleUrl.trim() || urlBusy}>
+          {urlBusy ? '抓取中' : '导入 URL'}
         </button>
       </form>
 
@@ -187,6 +224,11 @@ export default function IngestPanel({ project, onChanged }: IngestPanelProps) {
             {sources.map((source) => (
               <li key={source.id}>
                 <div className="source-path">{source.path}</div>
+                {source.originUrl && (
+                  <a className="source-origin" href={source.originUrl} target="_blank" rel="noreferrer">
+                    {source.originUrl}
+                  </a>
+                )}
                 <div className="muted">
                   {source.docType || 'unknown'} · {formatSize(source.sizeBytes)} · {source.status} ·{' '}
                   {formatTime(source.createdAt)}

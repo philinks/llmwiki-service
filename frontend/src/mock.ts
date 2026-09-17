@@ -381,6 +381,7 @@ export function mockSources(): SourceItem[] {
       docType: 'md',
       status: 'ingesting',
       sizeBytes: 9200,
+      originUrl: 'https://www.ruanyifeng.com/blog/2024/01/weekly-issue-286.html',
       createdAt: '2026-09-14T07:20:00Z',
     },
   ]
@@ -434,6 +435,30 @@ export function mockUploadResult(fileName: string, path?: string): {
     sourceId: `src-mock-${stamp}`,
     jobId: `job-mock-${stamp}`,
     path: path || `raw/sources/default/${fileName}`,
+  }
+}
+
+export function mockImportResult(url: string, path?: string): {
+  sourceId: string
+  jobId: string
+  path: string
+  title: string
+  url: string
+} {
+  const stamp = Date.now()
+  const host = (() => {
+    try {
+      return new URL(url).hostname
+    } catch {
+      return 'example.com'
+    }
+  })()
+  return {
+    sourceId: `src-mock-${stamp}`,
+    jobId: `job-mock-${stamp}`,
+    path: path || `url/${host}/mock-article.md`,
+    title: '（mock）抓取到的文章标题',
+    url,
   }
 }
 

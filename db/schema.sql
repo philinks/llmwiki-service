@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS sources (
   project_id  UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   path        TEXT NOT NULL,                         -- 相对 raw_root 的路径
   doc_type    TEXT,                                  -- pdf / md / txt / docx ...
+  origin_url  TEXT,                                  -- 仅「粘贴 URL 导入」的来源非空，记录原文链接
   sha256      TEXT,                                  -- 增量判断与去重
   size_bytes  BIGINT,
   status      TEXT NOT NULL DEFAULT 'pending',       -- pending/ingesting/done/failed

@@ -6,6 +6,7 @@ import multer from 'multer';
 import { getConfig } from '../../config';
 import { query, queryOne, withTransaction } from '../../db';
 import { createLogger } from '../../logger';
+import { ArticleFetchError, articlePath, fetchArticle, type FetchedArticle } from '../fetchArticle';
 import { resolveProjectId } from './health';
 
 /** 来源上传 + ingest job 队列相关路由（设计文档 §3.2 ingest 流）。 */
@@ -96,6 +97,7 @@ interface SourceListRow {
   doc_type: string | null;
   status: string;
   size_bytes: string | null;
+  origin_url: string | null;
   created_at: Date;
 }
 
@@ -109,6 +111,62 @@ interface JobListRow {
   error: string | null;
   source_path: string;
   updated_at: Date;
+}
+
+interface QueuedSource {
+  sourceId: string;
+  jobId: string;
+  path: string;
+}
+
+/**
+ * 原始材料落盘 + sources upsert + 入队 ingest_jobs（文件上传与 URL 导入共用）。
+ *
+ * 顺序刻意是「先落盘、再写 DB」：最坏只留下一个没被引用的文件，
+ * 反之则会出现「DB 有来源、磁盘无材料」，ingest 必然失败且无法自愈。
+ */
+async function persistSource(opts: {
+  projectId: string;
+  relPath: string;
+  docType: string;
+  content: Buffer;
+  originUrl?: string | null;
+}): Promise<QueuedSource> {
+  // 1) 原始来源落盘（raw/sources 只读参与 ingest，永不改写）
+  const absPath = join(getConfig().storage.rawRoot, opts.relPath);
+  await mkdir(dirname(absPath), { recursive: true });
+  await writeFile(absPath, opts.content);
+
+  // 2) 元数据 upsert：同 project 同 path 视为同一来源，sha256 供增量判断。
+  //    origin_url 用 COALESCE：文件上传不传该字段时保留已有值（URL 导入过的来源再被覆盖上传也不会丢链接）。
+  const sha256 = createHash('sha256').update(opts.content).digest('hex');
+  const created = await withTransaction(async (client) => {
+    const source = await client.query<{ id: string }>(
+      `INSERT INTO sources (project_id, path, doc_type, sha256, size_bytes, status, origin_url)
+            VALUES ($1, $2, $3, $4, $5, 'pending', $6)
+       ON CONFLICT (project_id, path) DO UPDATE
+              SET doc_type = EXCLUDED.doc_type,
+                  sha256 = EXCLUDED.sha256,
+                  size_bytes = EXCLUDED.size_bytes,
+                  status = 'pending',
+                  origin_url = COALESCE(EXCLUDED.origin_url, sources.origin_url)
+         RETURNING id`,
+      [opts.projectId, opts.relPath, opts.docType, sha256, opts.content.byteLength, opts.originUrl ?? null],
+    );
+    const sourceId = source.rows[0]?.id;
+    if (!sourceId) throw new Error('insert source returned no row');
+
+    const job = await client.query<{ id: string }>(
+      'INSERT INTO ingest_jobs (source_id) VALUES ($1) RETURNING id',
+      [sourceId],
+    );
+    const jobId = job.rows[0]?.id;
+    if (!jobId) throw new Error('insert ingest_job returned no row');
+
+    return { sourceId, jobId };
+  });
+
+  return { ...created, path: opts.relPath };
 }
 
 /**
@@ -152,46 +210,101 @@ ingestRouter.post(
         return;
       }
 
-      // 1) 原始来源落盘（raw/sources 只读参与 ingest，永不改写）
-      const absPath = join(getConfig().storage.rawRoot, relPath);
-      await mkdir(dirname(absPath), { recursive: true });
-      await writeFile(absPath, file.buffer);
-
-      // 2) 元数据 upsert：同 project 同 path 视为同一来源，sha256 供增量判断
-      const sha256 = createHash('sha256').update(file.buffer).digest('hex');
-      const docType = docTypeOf(relPath);
-      const created = await withTransaction(async (client) => {
-        const source = await client.query<{ id: string }>(
-          `INSERT INTO sources (project_id, path, doc_type, sha256, size_bytes, status)
-                VALUES ($1, $2, $3, $4, $5, 'pending')
-           ON CONFLICT (project_id, path) DO UPDATE
-                  SET doc_type = EXCLUDED.doc_type,
-                      sha256 = EXCLUDED.sha256,
-                      size_bytes = EXCLUDED.size_bytes,
-                      status = 'pending'
-             RETURNING id`,
-          [projectId, relPath, docType, sha256, file.size],
-        );
-        const sourceId = source.rows[0]?.id;
-        if (!sourceId) throw new Error('insert source returned no row');
-
-        const job = await client.query<{ id: string }>(
-          'INSERT INTO ingest_jobs (source_id) VALUES ($1) RETURNING id',
-          [sourceId],
-        );
-        const jobId = job.rows[0]?.id;
-        if (!jobId) throw new Error('insert ingest_job returned no row');
-
-        return { sourceId, jobId };
+      const created = await persistSource({
+        projectId,
+        relPath,
+        docType: docTypeOf(relPath),
+        content: file.buffer,
       });
 
       log.info('source uploaded', { sourceId: created.sourceId, jobId: created.jobId, path: relPath });
-      res.status(201).json({ sourceId: created.sourceId, jobId: created.jobId, path: relPath });
+      res.status(201).json(created);
     } catch (err) {
       next(err);
     }
   },
 );
+
+/**
+ * 同名路径已被别的来源占用时，用 URL 哈希补后缀，避免两篇文章互相覆盖。
+ * 同一 URL 重复导入走原路径（视为同一来源，交给增量缓存判断是否需要重跑）。
+ */
+async function resolveUrlPath(projectId: string, basePath: string, url: string): Promise<string> {
+  const existing = await queryOne<{ origin_url: string | null }>(
+    'SELECT origin_url FROM sources WHERE project_id = $1 AND path = $2',
+    [projectId, basePath],
+  );
+  if (!existing || existing.origin_url === url) return basePath;
+  const suffix = createHash('sha256').update(url).digest('hex').slice(0, 6);
+  return basePath.replace(/\.md$/i, `-${suffix}.md`);
+}
+
+/**
+ * POST /api/sources/url —— 粘贴 URL 导入：
+ * 服务端抓取网页 → 正文转 Markdown 落到 raw/sources → 复用文件上传那条 ingest 链路（worker 无需改动）。
+ * body: { url, project?, path? }
+ */
+ingestRouter.post('/sources/url', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const body = req.body as Record<string, unknown>;
+    const rawUrl = asString(body.url);
+    if (!rawUrl) {
+      res.status(400).json({ error: { message: 'url is required' } });
+      return;
+    }
+
+    const projectName = asString(body.project) ?? 'default';
+    const projectId = await resolveProjectId(projectName);
+    if (!projectId) {
+      res.status(404).json({ error: { message: `project not found: ${projectName}` } });
+      return;
+    }
+
+    // 抓取失败都是可解释的（超时/403/内网地址/正文过短），按 4xx 直接回给用户
+    let article: FetchedArticle;
+    try {
+      article = await fetchArticle(rawUrl);
+    } catch (err) {
+      if (err instanceof ArticleFetchError) {
+        log.warn('url import rejected', { url: rawUrl, err: err.message });
+        res.status(err.status).json({ error: { message: err.message } });
+        return;
+      }
+      throw err;
+    }
+
+    const provided = asString(body.path);
+    let relPath: string;
+    if (provided) {
+      const safe = safeRelativePath(provided);
+      if (!safe) {
+        res.status(400).json({ error: { message: 'invalid path: must be relative and must not contain ".."' } });
+        return;
+      }
+      relPath = safe;
+    } else {
+      relPath = await resolveUrlPath(projectId, articlePath(article.url, article.title), article.url);
+    }
+
+    const created = await persistSource({
+      projectId,
+      relPath,
+      docType: 'md',
+      content: Buffer.from(article.markdown, 'utf8'),
+      originUrl: article.url,
+    });
+
+    log.info('source imported from url', {
+      sourceId: created.sourceId,
+      jobId: created.jobId,
+      path: relPath,
+      url: article.url,
+    });
+    res.status(201).json({ ...created, title: article.title, url: article.url });
+  } catch (err) {
+    next(err);
+  }
+});
 
 /** GET /api/sources?project=default&limit=100 */
 ingestRouter.get('/sources', async (req, res, next) => {
@@ -206,7 +319,7 @@ ingestRouter.get('/sources', async (req, res, next) => {
     }
 
     const rows = await query<SourceListRow>(
-      `SELECT id, path, doc_type, status, size_bytes, created_at
+      `SELECT id, path, doc_type, status, size_bytes, origin_url, created_at
          FROM sources
         WHERE project_id = $1
         ORDER BY created_at DESC
@@ -222,6 +335,8 @@ ingestRouter.get('/sources', async (req, res, next) => {
         status: r.status,
         // BIGINT 经 pg 返回字符串，转数字方便前端展示
         sizeBytes: r.size_bytes === null ? null : Number(r.size_bytes),
+        // 仅 URL 导入的来源非空，前端据此渲染可点击的原文链接
+        originUrl: r.origin_url,
         createdAt: r.created_at,
       })),
     );
