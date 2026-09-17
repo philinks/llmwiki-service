@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { PointerEvent as ReactPointerEvent } from 'react'
 import type { GraphData, GraphNode } from '../api'
 
 /** 节点类型配色，左栏清单的图例与画布共用。 */
@@ -24,48 +25,490 @@ const colorOf = (type: string) => TYPE_COLORS[type] ?? '#475569'
 const labelOf = (type: string) => TYPE_LABELS[type] ?? type
 
 // 画布用固定边长：SVG 靠 viewBox 等比缩放到可用空间，画布越大文字反而被缩得越小。
-// 之前图谱挤在 320px 的左栏里、560 的画布被缩到约 0.57 倍，才是「太小看不清」的主因。
-const CANVAS = 780
-const CIRCLE_RADIUS = 320 // 圆周，外围留白给标签
-const NODE_RADIUS = 13
-// 一个标签横向大约占用这么多像素（10 个汉字 + 左右间距）。
-// 圆周上均分给每个节点的弧长不足这个值时，常显标签必然互相压住，改为只在悬停邻域显示。
+const CANVAS = 1000
+/** 节点半径区间：按被引用次数开方映射（圆面积正比于被引用次数，比线性映射更符合「重要性」直觉）。 */
+const R_MIN = 6
+const R_MAX = 24
+/** 力导向是 O(n²)：超过这个规模退回「按来源分簇的静态排布」，避免浏览器卡住。 */
+const FORCE_NODE_LIMIT = 600
+/** 簇边界在节点半径之外再外扩的距离，避免虚线穿过节点。 */
+const CLUSTER_PAD = 14
+/** 节点圆之间强制保留的间隙，硬球分离用。 */
+const NODE_GAP = 3
+/** 归一化时留的边距，给节点标签与簇名用。 */
+const EDGE_PADDING = 70
+/** 节点标签字号（CSS 里的 .graph-node text 必须与它一致，标签避让按此估算） */
+const LABEL_FONT = 12
+/** 单个字符的估算宽度：汉字约等于字号，西文更窄，取 0.95 折中 */
+const LABEL_CHAR_W = LABEL_FONT * 0.95
+/** 节点标签截断长度（约 10 个汉字） */
 const LABEL_MAX = 10
-const LABEL_BUDGET = 130
+/** 簇名截断长度（约 16 个汉字） */
+const CLUSTER_LABEL_MAX = 16
+/** 标签最长时的一半宽度，用于把簇名夹回画布内 */
+const CLUSTER_LABEL_HALF = 130
+/** 缩放范围与单步倍率 */
+const MIN_ZOOM = 0.5
+const MAX_ZOOM = 6
+const ZOOM_STEP = 1.2
+/** 判定「拖动」而非「点击」的位移阈值（客户端像素） */
+const DRAG_THRESHOLD = 4
 
-function shorten(text: string): string {
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
+
+function shorten(text: string, max: number): string {
   const value = text.trim()
-  return value.length > LABEL_MAX ? `${value.slice(0, LABEL_MAX)}…` : value
+  return value.length > max ? `${value.slice(0, max)}…` : value
 }
+
+const titleOf = (node: GraphNode) => node.title || node.path
+
+/** 字符串 → [0,1) 的确定性伪随机（FNV-1a）。初始散射必须确定性，否则每次刷新布局都会变。 */
+function hash01(text: string): number {
+  let h = 2166136261
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return ((h >>> 0) % 100000) / 100000
+}
+
+type Point = { x: number; y: number }
 
 interface Placed {
   node: GraphNode
   x: number
   y: number
+  r: number
+  /** 分簇键：来源文档 id，无来源的页面统一为 NONE_GROUP */
+  group: string
+  /** 入链数（被引用次数） */
+  indegree: number
 }
 
-/** 等距圆环布局：按索引均分圆周，不引入图布局库。 */
-function layout(nodes: GraphNode[]): Placed[] {
-  const center = CANVAS / 2
-  const total = Math.max(1, nodes.length)
-  return nodes.map((node, index) => {
-    const angle = (2 * Math.PI * index) / total - Math.PI / 2
-    return {
-      node,
-      x: center + CIRCLE_RADIUS * Math.cos(angle),
-      y: center + CIRCLE_RADIUS * Math.sin(angle),
+interface Cluster {
+  key: string
+  label: string
+  size: number
+  /** 簇边界的平滑闭合路径；成员过少时为 null（不画边界） */
+  path: string | null
+  labelX: number
+  labelY: number
+}
+
+interface Layout {
+  placed: Placed[]
+  clusters: Cluster[]
+  /** 常显标签的节点 id（已做互斥避让，保证不互相压住） */
+  labeledIds: Set<string>
+}
+
+/** 无来源归属的页面（手工页、来源被删的旧数据）单独归为一簇。 */
+const NONE_GROUP = '__none__'
+
+function basename(filePath: string): string {
+  const file = filePath.split('/').pop() ?? filePath
+  return file.replace(/\.[a-z0-9]+$/i, '')
+}
+
+function sourceLabelOf(key: string, members: Placed[]): string {
+  if (key === NONE_GROUP) return '未归属来源'
+  for (const member of members) {
+    const path = member.node.sourcePath
+    if (path) return basename(path)
+  }
+  return '来源文档'
+}
+
+/** Andrew monotone chain：返回逆时针凸包顶点。 */
+function convexHull(points: Point[]): Point[] {
+  const pts = [...points].sort((a, b) => a.x - b.x || a.y - b.y)
+  const cross = (o: Point, a: Point, b: Point) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+
+  const half = (input: Point[]): Point[] => {
+    const out: Point[] = []
+    for (const p of input) {
+      while (out.length >= 2 && cross(out[out.length - 2], out[out.length - 1], p) <= 0) out.pop()
+      out.push(p)
     }
-  })
+    out.pop()
+    return out
+  }
+
+  return [...half(pts), ...half([...pts].reverse())]
 }
 
-/** 全幅图谱：点节点打开对应页面，悬停高亮该节点与其直接邻居。 */
+/** 用二次贝塞尔穿过各边中点，把折线凸包画成柔和的闭合曲线（比纯多边形少些呆板感）。 */
+function blobPath(points: Point[]): string {
+  const n = points.length
+  if (n < 3) return ''
+  const mid = (a: Point, b: Point): Point => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 })
+  const start = mid(points[n - 1], points[0])
+  let d = `M ${start.x.toFixed(1)} ${start.y.toFixed(1)}`
+  for (let i = 0; i < n; i += 1) {
+    const current = points[i]
+    const next = points[(i + 1) % n]
+    const m = mid(current, next)
+    d += ` Q ${current.x.toFixed(1)} ${current.y.toFixed(1)} ${m.x.toFixed(1)} ${m.y.toFixed(1)}`
+  }
+  return `${d} Z`
+}
+
+/**
+ * Fruchterman-Reingold 风格力导向：全局斥力 + 边引力 + 簇心/向心引力，温度线性退火。
+ * 完全确定性（初始位置与重合拆解都不依赖 Math.random），同一份数据每次渲染结果一致。
+ */
+function relax(placed: Placed[], edges: GraphData['edges'], ids: Set<string>): void {
+  const n = placed.length
+  const center = CANVAS / 2
+  const k = Math.sqrt((CANVAS * CANVAS * 0.5) / n)
+  const iterations = n <= 120 ? 300 : n <= 300 ? 180 : 60
+
+  const index = new Map(placed.map((p, i) => [p.node.id, i]))
+  const links: Array<[number, number]> = []
+  for (const edge of edges) {
+    if (!ids.has(edge.from) || !ids.has(edge.to)) continue
+    const a = index.get(edge.from)
+    const b = index.get(edge.to)
+    if (a === undefined || b === undefined || a === b) continue
+    links.push([a, b])
+  }
+
+  const dxs = new Float64Array(n)
+  const dys = new Float64Array(n)
+  let temp = CANVAS / 8
+  const cooling = temp / (iterations + 1)
+
+  for (let step = 0; step < iterations; step += 1) {
+    dxs.fill(0)
+    dys.fill(0)
+
+    // 每轮重算簇质心，用来把同簇节点收拢成团
+    const centroids = new Map<string, { x: number; y: number; count: number }>()
+    for (const p of placed) {
+      const c = centroids.get(p.group) ?? { x: 0, y: 0, count: 0 }
+      c.x += p.x
+      c.y += p.y
+      c.count += 1
+      centroids.set(p.group, c)
+    }
+
+    // 斥力：同簇减弱、异簇加强。只有边引力的话，跨簇的长边会把所有簇揉成一团。
+    for (let i = 0; i < n; i += 1) {
+      const a = placed[i]
+      for (let j = i + 1; j < n; j += 1) {
+        const b = placed[j]
+        let dx = a.x - b.x
+        let dy = a.y - b.y
+        let d2 = dx * dx + dy * dy
+        if (d2 < 1e-6) {
+          // 完全重合：按索引确定性拆开，避免除零
+          dx = (i - j) * 0.01
+          dy = 0.01
+          d2 = dx * dx + dy * dy
+        }
+        const d = Math.sqrt(d2)
+        const f = ((k * k) / d) * (a.group === b.group ? 0.55 : 1.7)
+        const ux = dx / d
+        const uy = dy / d
+        dxs[i] += ux * f
+        dys[i] += uy * f
+        dxs[j] -= ux * f
+        dys[j] -= uy * f
+      }
+    }
+
+    // 边引力：有 [[wikilink]] 关系的页面互相拉近
+    for (const [i, j] of links) {
+      const a = placed[i]
+      const b = placed[j]
+      const dx = a.x - b.x
+      const dy = a.y - b.y
+      const d = Math.max(0.01, Math.hypot(dx, dy))
+      const f = (d * d) / k
+      const ux = dx / d
+      const uy = dy / d
+      dxs[i] -= ux * f
+      dys[i] -= uy * f
+      dxs[j] += ux * f
+      dys[j] += uy * f
+    }
+
+    // 簇心引力 + 轻微向心引力：防止孤立节点、外围小簇飘出画布
+    for (let i = 0; i < n; i += 1) {
+      const p = placed[i]
+      const c = centroids.get(p.group)
+      if (c && c.count > 1) {
+        dxs[i] += (c.x / c.count - p.x) * 0.05
+        dys[i] += (c.y / c.count - p.y) * 0.05
+      }
+      dxs[i] += (center - p.x) * 0.012
+      dys[i] += (center - p.y) * 0.012
+    }
+
+    // 按温度限制单步位移并逐步降温：前期大步铺开，后期只做微调
+    for (let i = 0; i < n; i += 1) {
+      const p = placed[i]
+      const d = Math.hypot(dxs[i], dys[i])
+      if (d < 1e-9) continue
+      const stepLength = Math.min(d, temp) / d
+      p.x = clamp(p.x + dxs[i] * stepLength, 0, CANVAS)
+      p.y = clamp(p.y + dys[i] * stepLength, 0, CANVAS)
+    }
+    temp = Math.max(0.5, temp - cooling)
+  }
+}
+
+/** 硬球分离：把仍然压在一起的圆推开。力导向的斥力只保证「平均间距」，不保证不重叠。 */
+function separate(placed: Placed[]): void {
+  const iterations = placed.length > 300 ? 20 : 60
+  for (let step = 0; step < iterations; step += 1) {
+    let moved = 0
+    for (let i = 0; i < placed.length; i += 1) {
+      const a = placed[i]
+      for (let j = i + 1; j < placed.length; j += 1) {
+        const b = placed[j]
+        const min = a.r + b.r + NODE_GAP
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let d = Math.hypot(dx, dy)
+        if (d >= min) continue
+        if (d < 1e-6) {
+          // 圆心重合：按索引确定性拆开，避免除零
+          dx = (i - j) * 0.01 || 0.01
+          dy = 0.01
+          d = Math.hypot(dx, dy)
+        }
+        const push = (min - d) / 2
+        const ux = dx / d
+        const uy = dy / d
+        a.x -= ux * push
+        a.y -= uy * push
+        b.x += ux * push
+        b.y += uy * push
+        moved += 1
+      }
+    }
+    if (moved === 0) break
+  }
+}
+
+/** 等比缩放 + 平移，把整幅图摆到画布中间（只缩小不放大，节点少时不至于被拉得散乱）。 */
+function fit(placed: Placed[]): void {
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (const p of placed) {
+    minX = Math.min(minX, p.x - p.r)
+    minY = Math.min(minY, p.y - p.r)
+    maxX = Math.max(maxX, p.x + p.r)
+    maxY = Math.max(maxY, p.y + p.r)
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(maxX)) return
+
+  const avail = CANVAS - 2 * EDGE_PADDING
+  const scale = Math.min(1, avail / Math.max(1, maxX - minX), avail / Math.max(1, maxY - minY))
+  const cx = (minX + maxX) / 2
+  const cy = (minY + maxY) / 2
+  for (const p of placed) {
+    p.x = CANVAS / 2 + (p.x - cx) * scale
+    p.y = CANVAS / 2 + (p.y - cy) * scale
+    // 半径同比缩放：位置与半径是同一相似变换，分离后的「不重叠」才不会被缩放破坏
+    p.r = Math.max(R_MIN * 0.6, p.r * scale)
+  }
+}
+
+interface Box {
+  x1: number
+  x2: number
+  y1: number
+  y2: number
+}
+
+/** 节点标签的估算包围盒（标签画在圆上方，居中）。 */
+function labelBox(item: Placed): Box {
+  const text = shorten(titleOf(item.node), LABEL_MAX)
+  const half = (text.length * LABEL_CHAR_W + 6) / 2
+  const baseline = item.y - item.r - 5
+  return {
+    x1: item.x - half,
+    x2: item.x + half,
+    y1: baseline - LABEL_FONT,
+    y2: baseline + LABEL_FONT * 0.3,
+  }
+}
+
+const boxesOverlap = (a: Box, b: Box, pad = 2) =>
+  a.x1 - pad < b.x2 && b.x1 - pad < a.x2 && a.y1 - pad < b.y2 && b.y1 - pad < a.y2
+
+/** 标签是否压到别的节点圆（用外接方框近似，偏保守）。 */
+function labelHitsNode(placed: Placed[], box: Box, skipId: string): boolean {
+  for (const p of placed) {
+    if (p.node.id === skipId) continue
+    if (
+      box.x1 < p.x + p.r &&
+      p.x - p.r < box.x2 &&
+      box.y1 < p.y + p.r &&
+      p.y - p.r < box.y2
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * 常显标签的挑选：按被引用次数从高到低贪心放置，与已放标签或别的节点圆相撞就跳过。
+ * 这样「重要的先显示」，且显示出来的标签互不重叠；其余标签靠悬停邻域显示。
+ */
+function pickLabels(placed: Placed[]): Set<string> {
+  const keep = new Set<string>()
+  const boxes: Box[] = []
+  const candidates = [...placed].sort(
+    (a, b) => b.indegree - a.indegree || a.node.id.localeCompare(b.node.id),
+  )
+  for (const item of candidates) {
+    const box = labelBox(item)
+    if (boxes.some((other) => boxesOverlap(other, box))) continue
+    if (labelHitsNode(placed, box, item.node.id)) continue
+    boxes.push(box)
+    keep.add(item.node.id)
+  }
+  return keep
+}
+
+/** 每个来源簇的凸包边界与簇名位置。 */
+function buildClusters(placed: Placed[]): Cluster[] {
+  const byGroup = new Map<string, Placed[]>()
+  for (const p of placed) {
+    const list = byGroup.get(p.group)
+    if (list) list.push(p)
+    else byGroup.set(p.group, [p])
+  }
+
+  const clusters: Cluster[] = []
+  for (const [key, members] of byGroup) {
+    const label = shorten(sourceLabelOf(key, members), CLUSTER_LABEL_MAX)
+    const cx = members.reduce((sum, m) => sum + m.x, 0) / members.length
+    const cy = members.reduce((sum, m) => sum + m.y, 0) / members.length
+
+    // 一两个节点画凸包是退化的：只放簇名，不画边界
+    if (members.length < 3) {
+      clusters.push({
+        key,
+        label,
+        size: members.length,
+        path: null,
+        labelX: clamp(cx, CLUSTER_LABEL_HALF, CANVAS - CLUSTER_LABEL_HALF),
+        labelY: cy - 34,
+      })
+      continue
+    }
+
+    const pad = Math.max(...members.map((m) => m.r)) + CLUSTER_PAD
+    // 凸包穿过节点圆心，再沿「质心 → 顶点」方向外扩，保证节点圆都落在边界内
+    const hull = convexHull(members.map((m) => ({ x: m.x, y: m.y })))
+    const expanded = hull.map((p) => {
+      const dx = p.x - cx
+      const dy = p.y - cy
+      const d = Math.hypot(dx, dy) || 1
+      return { x: p.x + (dx / d) * pad, y: p.y + (dy / d) * pad }
+    })
+    const top = expanded.reduce((best, p) => (p.y < best.y ? p : best), expanded[0])
+
+    clusters.push({
+      key,
+      label,
+      size: members.length,
+      path: blobPath(expanded),
+      labelX: clamp(top.x, CLUSTER_LABEL_HALF, CANVAS - CLUSTER_LABEL_HALF),
+      labelY: top.y - 8,
+    })
+  }
+
+  return clusters.sort((a, b) => b.size - a.size || a.key.localeCompare(b.key))
+}
+
+function buildLayout(nodes: GraphNode[], edges: GraphData['edges']): Layout {
+  const center = CANVAS / 2
+  const ids = new Set(nodes.map((n) => n.id))
+
+  // 被引用次数：只统计两端都可见的边（后端截断后可能落到节点集之外）
+  const indegree = new Map<string, number>(nodes.map((n) => [n.id, 0]))
+  for (const edge of edges) {
+    if (!ids.has(edge.from) || !ids.has(edge.to)) continue
+    indegree.set(edge.to, (indegree.get(edge.to) ?? 0) + 1)
+  }
+  const maxIndeg = Math.max(1, ...nodes.map((n) => indegree.get(n.id) ?? 0))
+
+  // 按来源文档分组：一次 ingest 产出的页面天然共享主题，比 Louvain 社区更符合「知识分区」直觉
+  const groups = new Map<string, GraphNode[]>()
+  for (const node of nodes) {
+    const key = node.sourceId ?? NONE_GROUP
+    const list = groups.get(key)
+    if (list) list.push(node)
+    else groups.set(key, [node])
+  }
+  // 大簇先排布；同尺寸时按 key 兜底，保证初始位置不依赖 Map 迭代顺序
+  const ordered = [...groups.entries()].sort(
+    (a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]),
+  )
+
+  const placed: Placed[] = []
+  ordered.forEach(([key, members], groupIndex) => {
+    const angle = (2 * Math.PI * groupIndex) / ordered.length - Math.PI / 2
+    const ring = ordered.length === 1 ? 0 : CANVAS * (ordered.length === 2 ? 0.2 : 0.3)
+    const gx = center + ring * Math.cos(angle)
+    const gy = center + ring * Math.sin(angle)
+    // 簇内用金角螺旋铺开（被引用多的排在中心），起始角由簇 key 决定，保证确定性
+    const spread = Math.min(CANVAS * 0.17, 34 * Math.sqrt(members.length))
+    const sorted = [...members].sort(
+      (a, b) => (indegree.get(b.id) ?? 0) - (indegree.get(a.id) ?? 0) || a.id.localeCompare(b.id),
+    )
+    sorted.forEach((node, index) => {
+      const radius = members.length === 1 ? 0 : spread * Math.sqrt((index + 0.6) / members.length)
+      const theta = index * 2.39996 + hash01(key) * Math.PI * 2
+      const count = indegree.get(node.id) ?? 0
+      placed.push({
+        node,
+        x: clamp(gx + radius * Math.cos(theta), 0, CANVAS),
+        y: clamp(gy + radius * Math.sin(theta), 0, CANVAS),
+        r: R_MIN + (R_MAX - R_MIN) * Math.sqrt(count / maxIndeg),
+        group: key,
+        indegree: count,
+      })
+    })
+  })
+
+  if (placed.length > 1 && placed.length <= FORCE_NODE_LIMIT) {
+    relax(placed, edges, ids)
+  }
+  // 顺序：先分离（消重叠）再 fit（同比缩放），最后才挑标签 —— 标签避让必须基于最终坐标
+  separate(placed)
+  fit(placed)
+
+  return { placed, clusters: buildClusters(placed), labeledIds: pickLabels(placed) }
+}
+
+/** 全幅图谱：节点大小=被引用次数，按来源文档分簇；可拖拽/缩放/全屏，点节点打开页面。 */
 export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path: string) => void }) {
   const [hovered, setHovered] = useState<string | null>(null)
+  const [view, setView] = useState({ k: 1, x: 0, y: 0 })
+  const [panning, setPanning] = useState(false)
+  const [isFullscreen, setIsFullscreen] = useState(false)
+  const shellRef = useRef<HTMLDivElement | null>(null)
+  const svgRef = useRef<SVGSVGElement | null>(null)
+  const dragRef = useRef<{ view: Point; clientX: number; clientY: number } | null>(null)
+  const movedRef = useRef(false)
 
-  const items = useMemo(() => layout(graph.nodes), [graph.nodes])
-  const positions = useMemo(() => new Map(items.map((item) => [item.node.id, item])), [items])
+  const layout = useMemo(() => buildLayout(graph.nodes, graph.edges), [graph.nodes, graph.edges])
+  const positions = useMemo(
+    () => new Map(layout.placed.map((item) => [item.node.id, item])),
+    [layout],
+  )
 
-  // 边比节点多得多（真实数据 15 节点 76 条边），单靠放大仍难辨：
+  // 边比节点多得多（真实数据 71 节点 393 条边），单靠放大仍难辨：
   // 悬停时只留该节点与其直接邻居，其余淡化。
   const highlighted = useMemo(() => {
     if (hovered === null) return null
@@ -77,75 +520,240 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
     return set
   }, [hovered, graph.edges])
 
-  const hoveredNode = hovered === null ? null : graph.nodes.find((node) => node.id === hovered) ?? null
-  const communities = new Set(graph.nodes.map((node) => node.community)).size
+  const hoveredItem = hovered === null ? null : positions.get(hovered) ?? null
+  const hoveredGroup = hoveredItem?.group ?? null
+
+  /** 客户端坐标 → SVG 视图坐标（viewBox 空间）：画布按 meet 等比缩放，必须走 CTM 反变换。 */
+  const toView = useCallback((clientX: number, clientY: number): Point | null => {
+    const svg = svgRef.current
+    const ctm = svg?.getScreenCTM()
+    if (!svg || !ctm) return null
+    const point = svg.createSVGPoint()
+    point.x = clientX
+    point.y = clientY
+    const mapped = point.matrixTransform(ctm.inverse())
+    return { x: mapped.x, y: mapped.y }
+  }, [])
+
+  /** 以 anchor（视图坐标）为锚点缩放：该点在屏幕上的位置保持不动。 */
+  const zoomAt = useCallback((anchor: Point, factor: number) => {
+    setView((prev) => {
+      const k = clamp(prev.k * factor, MIN_ZOOM, MAX_ZOOM)
+      const ratio = k / prev.k
+      return {
+        k,
+        x: anchor.x - (anchor.x - prev.x) * ratio,
+        y: anchor.y - (anchor.y - prev.y) * ratio,
+      }
+    })
+  }, [])
+
+  const zoomByStep = (factor: number) => zoomAt({ x: CANVAS / 2, y: CANVAS / 2 }, factor)
+
+  // 滚轮缩放要 preventDefault，而 React 在根节点上的 wheel 监听是被动的，只能自己挂原生监听
+  useEffect(() => {
+    const svg = svgRef.current
+    if (!svg) return
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault()
+      const anchor = toView(event.clientX, event.clientY)
+      if (anchor) zoomAt(anchor, event.deltaY < 0 ? ZOOM_STEP : 1 / ZOOM_STEP)
+    }
+    svg.addEventListener('wheel', onWheel, { passive: false })
+    return () => svg.removeEventListener('wheel', onWheel)
+  }, [toView, zoomAt])
+
+  // 全屏状态要与浏览器同步：用户按 Esc 退出时按钮文案也得跟着变
+  useEffect(() => {
+    const onFullscreenChange = () => setIsFullscreen(document.fullscreenElement === shellRef.current)
+    document.addEventListener('fullscreenchange', onFullscreenChange)
+    return () => document.removeEventListener('fullscreenchange', onFullscreenChange)
+  }, [])
+
+  const toggleFullscreen = () => {
+    const shell = shellRef.current
+    if (!shell) return
+    if (document.fullscreenElement) void document.exitFullscreen()
+    else void shell.requestFullscreen()
+  }
+
+  const onPointerDown = (event: ReactPointerEvent<SVGSVGElement>) => {
+    if (event.button !== 0) return
+    const start = toView(event.clientX, event.clientY)
+    if (!start) return
+    dragRef.current = { view: start, clientX: event.clientX, clientY: event.clientY }
+    movedRef.current = false
+    try {
+      // 极快的点击可能在这一刻指针已抬起，捕获失败不该中断拖动（指针还在画布上照样能拖）
+      event.currentTarget.setPointerCapture(event.pointerId)
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  const onPointerMove = (event: ReactPointerEvent<SVGSVGElement>) => {
+    const drag = dragRef.current
+    if (!drag) return
+    if (!movedRef.current) {
+      // 位移超过阈值才算拖动：否则在节点上按下时的手抖会被当成拖拽，页面就打不开了
+      if (Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) < DRAG_THRESHOLD) return
+      movedRef.current = true
+      setPanning(true)
+    }
+    const current = toView(event.clientX, event.clientY)
+    if (!current) return
+    dragRef.current = { ...drag, view: current }
+    setView((prev) => ({ ...prev, x: prev.x + (current.x - drag.view.x), y: prev.y + (current.y - drag.view.y) }))
+  }
+
+  const endDrag = (event: ReactPointerEvent<SVGSVGElement>) => {
+    dragRef.current = null
+    setPanning(false)
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+  }
+
+  const showLabel = (id: string) =>
+    layout.labeledIds.has(id) || (highlighted !== null && highlighted.has(id))
   const tone = (id: string) => (highlighted === null ? '' : highlighted.has(id) ? ' is-active' : ' is-dim')
   const edgeTone = (from: string, to: string) =>
     highlighted === null ? '' : from === hovered || to === hovered ? ' is-active' : ' is-dim'
+  const clusterTone = (key: string) =>
+    hoveredGroup === null ? '' : hoveredGroup === key ? ' is-active' : ' is-dim'
 
-  // 节点少时常显全部标签；节点多了常显只会叠成一团，改为只显示悬停邻域的名字
-  const arcPerNode = (2 * Math.PI * CIRCLE_RADIUS) / Math.max(1, graph.nodes.length)
-  const labelsAlways = arcPerNode >= LABEL_BUDGET
-  const showLabel = (id: string) => labelsAlways || (highlighted !== null && highlighted.has(id))
+  const dense = layout.labeledIds.size < layout.placed.length
 
   return (
-    <div className="graph">
+    <div className="graph" ref={shellRef}>
       <div className="graph-head">
-        <span className="muted">
-          {graph.nodes.length} 个节点 · {graph.edges.length} 条边 · {communities} 个社区
-        </span>
-        <span className="graph-hover muted">
-          {hoveredNode
-            ? `${hoveredNode.title}（${hoveredNode.path}）`
-            : labelsAlways
-              ? '点击节点打开对应页面，悬停可高亮其邻居'
-              : '节点较多，已隐藏常显标签：悬停可显示名称与其邻居，点击节点打开页面'}
-        </span>
+        <div className="graph-meta">
+          <span className="muted">
+            {graph.nodes.length} 个节点 · {graph.edges.length} 条边 · {layout.clusters.length} 个来源簇
+          </span>
+          <span className="graph-hover muted">
+            {hoveredItem
+              ? `${titleOf(hoveredItem.node)}（${hoveredItem.node.path}）· 被引用 ${hoveredItem.indegree} 次`
+              : dense
+                ? '大小=被引用次数，虚线框=来源文档；滚轮缩放、拖动平移，悬停看邻居'
+                : '大小=被引用次数，虚线框=来源文档；滚轮缩放、拖动平移，点击节点打开页面'}
+          </span>
+        </div>
+        <div className="graph-tools">
+          <button
+            type="button"
+            className="graph-tool"
+            title="缩小"
+            aria-label="缩小"
+            onClick={() => zoomByStep(1 / ZOOM_STEP)}
+          >
+            −
+          </button>
+          <button
+            type="button"
+            className="graph-tool"
+            title="放大"
+            aria-label="放大"
+            onClick={() => zoomByStep(ZOOM_STEP)}
+          >
+            ＋
+          </button>
+          <span className="graph-zoom muted">{Math.round(view.k * 100)}%</span>
+          <button
+            type="button"
+            className="graph-tool"
+            title="恢复默认视图"
+            onClick={() => setView({ k: 1, x: 0, y: 0 })}
+          >
+            重置
+          </button>
+          <button type="button" className="graph-tool" onClick={toggleFullscreen}>
+            {isFullscreen ? '退出全屏' : '全屏'}
+          </button>
+        </div>
       </div>
 
-      <svg viewBox={`0 0 ${CANVAS} ${CANVAS}`} className="graph-svg" role="img" aria-label="知识图谱">
-        {graph.edges.map((edge, index) => {
-          const from = positions.get(edge.from)
-          const to = positions.get(edge.to)
-          if (!from || !to) return null
-          return (
-            <line
-              key={index}
-              className={`graph-edge${edgeTone(edge.from, edge.to)}`}
-              x1={from.x}
-              y1={from.y}
-              x2={to.x}
-              y2={to.y}
-            />
-          )
-        })}
-        {items.map(({ node, x, y }) => (
-          <g
-            key={node.id}
-            className={`graph-node${tone(node.id)}`}
-            role="button"
-            tabIndex={0}
-            onMouseEnter={() => setHovered(node.id)}
-            onMouseLeave={() => setHovered(null)}
-            onFocus={() => setHovered(node.id)}
-            onBlur={() => setHovered(null)}
-            onClick={() => onOpen(node.path)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' || event.key === ' ') {
-                event.preventDefault()
-                onOpen(node.path)
-              }
-            }}
-          >
-            <title>{`${node.title}（${node.path}）`}</title>
-            <circle cx={x} cy={y} r={NODE_RADIUS} fill={colorOf(node.type)} />
-            {showLabel(node.id) && (
-              <text x={x} y={y - NODE_RADIUS - 7} textAnchor="middle">
-                {shorten(node.title)}
-              </text>
-            )}
-          </g>
-        ))}
+      <svg
+        ref={svgRef}
+        viewBox={`0 0 ${CANVAS} ${CANVAS}`}
+        className={`graph-svg${panning ? ' is-panning' : ''}`}
+        role="img"
+        aria-label="知识图谱"
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+      >
+        <g transform={`translate(${view.x.toFixed(2)} ${view.y.toFixed(2)}) scale(${view.k.toFixed(4)})`}>
+          {layout.clusters.map((cluster) =>
+            cluster.path ? (
+              <path
+                key={`hull-${cluster.key}`}
+                className={`graph-cluster${clusterTone(cluster.key)}`}
+                d={cluster.path}
+              />
+            ) : null,
+          )}
+
+          {graph.edges.map((edge, index) => {
+            const from = positions.get(edge.from)
+            const to = positions.get(edge.to)
+            if (!from || !to) return null
+            return (
+              <line
+                key={index}
+                className={`graph-edge${edgeTone(edge.from, edge.to)}`}
+                x1={from.x}
+                y1={from.y}
+                x2={to.x}
+                y2={to.y}
+              />
+            )
+          })}
+
+          {layout.clusters.map((cluster) => (
+            <text
+              key={`hull-label-${cluster.key}`}
+              className={`graph-cluster-label${clusterTone(cluster.key)}`}
+              x={cluster.labelX}
+              y={cluster.labelY}
+              textAnchor="middle"
+            >
+              {cluster.label}（{cluster.size}）
+            </text>
+          ))}
+
+          {layout.placed.map(({ node, x, y, r }) => (
+            <g
+              key={node.id}
+              className={`graph-node${tone(node.id)}`}
+              role="button"
+              tabIndex={0}
+              onMouseEnter={() => setHovered(node.id)}
+              onMouseLeave={() => setHovered(null)}
+              onFocus={() => setHovered(node.id)}
+              onBlur={() => setHovered(null)}
+              onClick={() => {
+                // 拖动结束后的 click 不应打开页面
+                if (!movedRef.current) onOpen(node.path)
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault()
+                  onOpen(node.path)
+                }
+              }}
+            >
+              <title>{`${titleOf(node)}（${node.path}）`}</title>
+              <circle cx={x} cy={y} r={r} fill={colorOf(node.type)} />
+              {showLabel(node.id) && (
+                <text x={x} y={y - r - 5} textAnchor="middle">
+                  {shorten(titleOf(node), LABEL_MAX)}
+                </text>
+              )}
+            </g>
+          ))}
+        </g>
       </svg>
     </div>
   )

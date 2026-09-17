@@ -3,6 +3,7 @@ import { query, queryOne, withTransaction } from '../db';
 import { getLlmClient } from '../llm';
 import { createLogger } from '../logger';
 import { extractText, resolveWithinRoot } from './extract';
+import { rebuildProjectCommunities } from './community-rebuild';
 import { parseFileBlocks } from './parseFileBlocks';
 import { buildAnalyzePrompt, buildGeneratePrompt, parseAnalysisJson, type Analysis } from './prompts';
 import { markDone, markProgress, type ClaimedJob } from './queue';
@@ -165,4 +166,12 @@ export async function processJob(job: ClaimedJob): Promise<void> {
   // ---- 100 done ----
   await markDone(job.id, `ingested ${pages.length} pages`);
   jobLog.info('ingest finished', { pages: pages.length, truncated: parsed.truncated });
+
+  // 重建社区划分，让新页面的归属立刻可用（否则要等次日 3 点的 CronJob，图谱上的分簇会滞后）。
+  // 社区只是展示层增强，失败不改变 job 成败：只告警，交给 CronJob 兜底。
+  try {
+    jobLog.info('communities rebuilt', await rebuildProjectCommunities(source.project_id));
+  } catch (err) {
+    jobLog.warn('community rebuild failed; clustering stays stale', { error: String(err) });
+  }
 }

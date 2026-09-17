@@ -84,6 +84,10 @@ export interface GraphNode {
   type: string
   title: string
   community: number
+  // 来源文档：画布按它分簇（同一份来源产出的页面聚成一团），sourcePath 用作簇标签。
+  // 老后端不返回这两个字段，故可选。
+  sourceId?: string | null
+  sourcePath?: string | null
 }
 
 export interface GraphEdge {

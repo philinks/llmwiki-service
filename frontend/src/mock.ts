@@ -316,6 +316,8 @@ export function mockGraph(): GraphData {
       type: page.type,
       title: page.title,
       community: COMMUNITIES[page.id] ?? 0,
+      sourceId: page.source?.id ?? null,
+      sourcePath: page.source?.path ?? null,
     })),
     edges: GRAPH_EDGES.map(([from, to]) => ({ from, to })),
   }

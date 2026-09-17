@@ -883,10 +883,39 @@ code {
 .graph-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
   font-size: 12px;
+}
+
+.graph-meta {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  min-width: 0;
+}
+
+.graph-tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 缩放/重置/全屏按钮：比全局按钮更紧凑，避免在头部占掉过多宽度 */
+.graph-tool {
+  padding: 2px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.graph-zoom {
+  min-width: 38px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
 }
 
 .graph-hover {
@@ -903,16 +932,62 @@ code {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: var(--radius);
+  /* 拖动画布用 pointer 事件，需屏蔽浏览器的滚动/选中行为 */
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.graph-svg.is-panning {
+  cursor: grabbing;
+}
+
+/* 全屏时容器即全屏元素，自己给个背景与内边距 */
+.graph:fullscreen {
+  height: 100vh;
+  padding: 14px;
+  background: var(--bg);
+}
+
+/* 来源簇边界：虚线平滑闭合曲线，只有簇名与成员数，不抢节点本身的视觉权重 */
+.graph-cluster {
+  fill: rgba(148, 163, 184, 0.07);
+  stroke: #b6c2cf;
+  stroke-width: 1.2;
+  stroke-dasharray: 5 5;
+  stroke-linejoin: round;
+  transition: opacity 0.15s ease;
+}
+
+.graph-cluster.is-active {
+  fill: rgba(37, 99, 235, 0.06);
+  stroke: #8fa3b8;
+}
+
+.graph-cluster.is-dim {
+  opacity: 0.15;
+}
+
+.graph-cluster-label {
+  font-size: 14px;
+  font-weight: 600;
+  fill: var(--muted);
+  letter-spacing: 0.5px;
+  transition: opacity 0.15s ease;
+}
+
+.graph-cluster-label.is-dim {
+  opacity: 0.18;
 }
 
 .graph-edge {
   stroke: #c7d0da;
-  stroke-width: 1;
+  stroke-width: 0.8;
 }
 
 .graph-edge.is-active {
   stroke: var(--accent);
-  stroke-width: 2;
+  stroke-width: 1.6;
 }
 
 .graph-edge.is-dim {
@@ -925,10 +1000,11 @@ code {
 
 .graph-node circle {
   stroke: #fff;
-  stroke-width: 2;
+  stroke-width: 1.5;
 }
 
 .graph-node text {
+  /* 必须与 GraphPanel.tsx 的 LABEL_FONT 保持一致（标签避让按该字号估算） */
   font-size: 12px;
   fill: var(--muted);
 }

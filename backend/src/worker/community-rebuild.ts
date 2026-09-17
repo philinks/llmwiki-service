@@ -27,13 +27,32 @@ async function loadProjects(name: string | null): Promise<ProjectRow[]> {
 }
 
 async function rebuildProject(project: ProjectRow): Promise<void> {
-  const graph = await loadGraph(project.id);
+  const result = await rebuildProjectCommunities(project.id);
+  process.stdout.write(
+    `[community-rebuild] project=${project.name} nodes=${result.nodes} `
+      + `communities=${result.communities} sparse=${result.sparse} `
+      + `(cohesion < ${SPARSE_COHESION_THRESHOLD})\n`,
+  );
+}
+
+/**
+ * 重建单个 project 的社区划分（Louvain 简化实现），整体替换 wiki_communities。
+ *
+ * ingest 完成后会调用它（见 worker/ingest.ts），让新页面的社区归属立即可用，
+ * 不必等下一天的 CronJob；因此这里不负责日志与进程退出，只返回统计结果。
+ */
+export async function rebuildProjectCommunities(projectId: string): Promise<{
+  nodes: number;
+  communities: number;
+  sparse: number;
+}> {
+  const graph = await loadGraph(projectId);
   const communities = detectCommunities(graph);
   const sparse = communities.filter((c) => c.sparse).length;
 
   await withTransaction(async (client) => {
     // 整体替换：先清空该项目旧划分，再批量写入（社区 id 每次重算都会变，增量更新无意义）
-    await client.query(`DELETE FROM wiki_communities WHERE project_id = $1`, [project.id]);
+    await client.query(`DELETE FROM wiki_communities WHERE project_id = $1`, [projectId]);
     for (const community of communities) {
       if (community.members.length === 0) continue;
       await client.query(
@@ -41,16 +60,12 @@ async function rebuildProject(project: ProjectRow): Promise<void> {
          SELECT $1::uuid, $2::int, t, $3::int, $4::real, now()
            FROM unnest($5::uuid[]) AS t
          ON CONFLICT DO NOTHING`,
-        [project.id, community.id, community.members.length, community.cohesion, community.members],
+        [projectId, community.id, community.members.length, community.cohesion, community.members],
       );
     }
   });
 
-  process.stdout.write(
-    `[community-rebuild] project=${project.name} nodes=${graph.nodes.size} `
-      + `communities=${communities.length} sparse=${sparse} `
-      + `(cohesion < ${SPARSE_COHESION_THRESHOLD})\n`,
-  );
+  return { nodes: graph.nodes.size, communities: communities.length, sparse };
 }
 
 async function main(): Promise<void> {
@@ -65,13 +80,16 @@ async function main(): Promise<void> {
   }
 }
 
-main()
-  .then(async () => {
-    await closePool().catch(() => undefined);
-    process.exit(0);
-  })
-  .catch(async (err: unknown) => {
-    process.stderr.write(`[community-rebuild] failed: ${String(err)}\n`);
-    await closePool().catch(() => undefined);
-    process.exit(1);
-  });
+// 被 ingest worker import 时不要执行脚本主体（否则每次 ingest 都会跑全量 project）
+if (require.main === module) {
+  main()
+    .then(async () => {
+      await closePool().catch(() => undefined);
+      process.exit(0);
+    })
+    .catch(async (err: unknown) => {
+      process.stderr.write(`[community-rebuild] failed: ${String(err)}\n`);
+      await closePool().catch(() => undefined);
+      process.exit(1);
+    });
+}

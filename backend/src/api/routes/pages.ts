@@ -151,6 +151,8 @@ interface GraphNodeRow {
   path: string;
   type: string | null;
   title: string | null;
+  source_id: string | null;
+  source_path: string | null;
 }
 
 interface GraphEdgeRow {
@@ -173,10 +175,11 @@ pagesRouter.get('/graph', async (req, res, next) => {
     }
 
     const nodes = await query<GraphNodeRow>(
-      `SELECT id, path, type, title
-         FROM wiki_pages
-        WHERE project_id = $1
-        ORDER BY path ASC
+      `SELECT p.id, p.path, p.type, p.title, p.source_id, s.path AS source_path
+         FROM wiki_pages p
+         LEFT JOIN sources s ON s.id = p.source_id
+        WHERE p.project_id = $1
+        ORDER BY p.path ASC
         LIMIT $2`,
       [projectId, GRAPH_NODE_LIMIT],
     );
@@ -206,6 +209,11 @@ pagesRouter.get('/graph', async (req, res, next) => {
         type: n.type,
         title: n.title,
         community: communityByPage.get(n.id) ?? null,
+        // 来源文档：前端按它做力导向分簇（同来源的页面聚在一起），
+        // sourcePath 用于给簇打可读的标签。同一次 ingest 产出的页面共享这个 id，
+        // 天然形成「知识主题簇」。
+        sourceId: n.source_id,
+        sourcePath: n.source_path,
       })),
       edges: edges
         .filter((e) => visible.has(e.from_page) && visible.has(e.to_page))
