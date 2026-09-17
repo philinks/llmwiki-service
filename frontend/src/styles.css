@@ -767,6 +767,18 @@ code {
   gap: 6px;
 }
 
+/* 删除是不可逆操作，用红色和「重试/取消」区分开，避免误点 */
+.job-actions button.danger {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.job-actions button.danger:hover:not(:disabled) {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
 .source-path {
   font-family: var(--mono);
   font-size: 12px;

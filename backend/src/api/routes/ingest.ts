@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, join, normalize } from 'node:path';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import { getConfig } from '../../config';
 import { query, queryOne, withTransaction } from '../../db';
 import { createLogger } from '../../logger';
+import { rebuildProjectCommunities } from '../../worker/community-rebuild';
+import { resolveWithinRoot } from '../../worker/extract';
 import { ArticleFetchError, articlePath, fetchArticle, type FetchedArticle } from '../fetchArticle';
 import { resolveProjectId } from './health';
 
@@ -409,6 +411,106 @@ ingestRouter.post('/jobs/:id/retry', async (req, res, next) => {
 
     log.info('job retried', { jobId: id });
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** 只有终态任务可删除：pending/running 时 worker 可能正在写页面，删来源会让它的写入失败。 */
+const DELETABLE_STATES = new Set(['done', 'failed', 'cancelled']);
+
+interface JobSourceRow {
+  state: string;
+  source_id: string;
+  project_id: string;
+  path: string;
+}
+
+/**
+ * 尽力删除文件：ENOENT（页面只存在于 DB、文件早已不在）与权限问题都不该让整单失败，
+ * 因为此时 DB 已经删干净了，只剩一个没人引用的孤儿文件（无害）。
+ */
+async function removeQuietly(absPath: string): Promise<boolean> {
+  try {
+    await unlink(absPath);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      log.warn('delete file failed', { path: absPath, err: String(err) });
+    }
+    return false;
+  }
+}
+
+/**
+ * DELETE /api/jobs/:id —— 删除任务，并连带删除该来源、该来源产出的全部 wiki 页面及磁盘文件。
+ *
+ * DB 与文件必须一起删：只删 DB 会留下没人引用的文件，只删文件则页面读出来是空的。
+ * 顺序是先 DB（事务内）再文件 —— 中途失败只留孤儿文件，不会出现「有记录没内容」。
+ * 页面行删除会级联清掉 wiki_links 与 wiki_communities；其它页面里指向这些页面的 [[wikilink]]
+ * 会变成未解析的普通文本（图谱与引用不报错，只是不再可跳转）。
+ */
+ingestRouter.delete('/jobs/:id', async (req, res, next) => {
+  try {
+    const id = asJobId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: { message: 'invalid job id' } });
+      return;
+    }
+
+    const job = await queryOne<JobSourceRow>(
+      `SELECT j.state, s.id AS source_id, s.project_id, s.path
+         FROM ingest_jobs j
+         JOIN sources s ON s.id = j.source_id
+        WHERE j.id = $1`,
+      [id],
+    );
+    if (!job) {
+      res.status(404).json({ error: { message: `job not found: ${id}` } });
+      return;
+    }
+    if (!DELETABLE_STATES.has(job.state)) {
+      res.status(409).json({
+        error: { message: `任务正在${job.state === 'running' ? '处理中' : '排队'}，请先取消并等它结束再删除` },
+      });
+      return;
+    }
+
+    // 先取页面路径：落盘文件要靠它删；随后删页面行会级联清掉 links / communities
+    const pages = await query<{ path: string }>(`SELECT path FROM wiki_pages WHERE source_id = $1`, [
+      job.source_id,
+    ]);
+    await withTransaction(async (client) => {
+      await client.query(`DELETE FROM wiki_pages WHERE source_id = $1`, [job.source_id]);
+      // sources 上的 ingest_jobs 是 ON DELETE CASCADE，该来源的其它历史任务会一起消失
+      await client.query(`DELETE FROM sources WHERE id = $1`, [job.source_id]);
+    });
+
+    const { rawRoot, wikiRoot } = getConfig().storage;
+    const targets = [
+      resolveWithinRoot(rawRoot, job.path),
+      ...pages.map((page) => resolveWithinRoot(wikiRoot, page.path)),
+    ];
+    let deletedFiles = 0;
+    for (const target of targets) {
+      if (await removeQuietly(target)) deletedFiles += 1;
+    }
+
+    // 页面少了一批，旧社区划分的 size/cohesion 已经失准，重建一次让图谱立刻自洽
+    // （与 ingest 收尾同样处理：社区只是展示层增强，失败不影响删除结果，交给 CronJob 兜底）
+    try {
+      await rebuildProjectCommunities(job.project_id);
+    } catch (err) {
+      log.warn('community rebuild failed; clustering stays stale', { error: String(err) });
+    }
+
+    log.info('job deleted with its source', {
+      jobId: id,
+      path: job.path,
+      pages: pages.length,
+      files: deletedFiles,
+    });
+    res.json({ ok: true, path: job.path, deletedPages: pages.length, deletedFiles });
   } catch (err) {
     next(err);
   }

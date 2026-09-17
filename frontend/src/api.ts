@@ -153,6 +153,13 @@ export interface OkResult {
   ok: boolean
 }
 
+export interface DeleteJobResult {
+  ok: boolean
+  path: string
+  deletedPages: number
+  deletedFiles: number
+}
+
 export interface Citation {
   id: string
   path: string
@@ -376,6 +383,18 @@ export function retryJob(id: string): Promise<OkResult> {
 
 export function cancelJob(id: string): Promise<OkResult> {
   return request(`/api/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }, mockRetryResult)
+}
+
+/**
+ * 删除任务：后端会连同该来源、该来源产出的全部 wiki 页面及磁盘文件一起删除，不可恢复。
+ * 仅终态（已完成/失败/已取消）任务可删，处理中或排队中会返回 409。
+ */
+export function deleteJob(id: string): Promise<DeleteJobResult> {
+  return request(
+    `/api/jobs/${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+    () => ({ ok: true, path: '', deletedPages: 0, deletedFiles: 0 }),
+  )
 }
 
 /* ------------------------------ SSE 聊天 ------------------------------- */

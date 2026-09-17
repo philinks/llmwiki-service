@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import {
   cancelJob,
+  deleteJob,
   errMessage,
   formatSize,
   formatTime,
@@ -132,6 +133,24 @@ export default function IngestPanel({ project, onChanged }: IngestPanelProps) {
     }
   }
 
+  // 删除是不可逆的（连带该来源的全部 wiki 页面），因此先确认一次再发请求
+  const remove = async (job: JobItem) => {
+    const confirmed = window.confirm(
+      `删除后不可恢复：\n\n来源：${job.sourcePath}\n\n` +
+        '该来源生成的全部 wiki 页面、页面之间的链接，以及磁盘上的原始文件都会被一并删除。\n\n确认删除？',
+    )
+    if (!confirmed) return
+    setError(null)
+    try {
+      await deleteJob(job.id)
+      // 来源一并消失，两个列表都要刷新；页面也被删了，通知外层刷新知识树与图谱
+      await Promise.all([refreshJobs(), refreshSources()])
+      onChanged()
+    } catch (err) {
+      setError(errMessage(err))
+    }
+  }
+
   const onFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     setFile(event.target.files?.[0] ?? null)
   }
@@ -205,6 +224,12 @@ export default function IngestPanel({ project, onChanged }: IngestPanelProps) {
                     {(job.state === 'pending' || job.state === 'running') && (
                       <button type="button" onClick={() => act(job.id, 'cancel')}>
                         取消
+                      </button>
+                    )}
+                    {/* 处理中/排队中不给删除：worker 可能正在写页面，先取消再删 */}
+                    {job.state !== 'pending' && job.state !== 'running' && (
+                      <button type="button" className="danger" onClick={() => remove(job)}>
+                        删除
                       </button>
                     )}
                   </span>
