@@ -1009,6 +1009,12 @@ code {
   fill: var(--muted);
 }
 
+/* 悬停才冒出来的浮动标签不可命中：否则鼠标扫过时会抢走 hover、并在标签反复出现/消失之间抖动，
+   点击落点也会在按下与抬起之间换元素，导致 click 事件根本派发不到节点上 */
+.graph-node text.is-float {
+  pointer-events: none;
+}
+
 .graph-node:hover text,
 .graph-node.is-active text {
   fill: var(--accent);

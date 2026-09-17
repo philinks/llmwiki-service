@@ -101,10 +101,15 @@ interface Layout {
   clusters: Cluster[]
   /** 常显标签的节点 id（已做互斥避让，保证不互相压住） */
   labeledIds: Set<string>
+  /** 常显标签的包围盒，悬停标签避让时直接复用，免得重算 */
+  labelBoxes: Box[]
 }
 
 /** 无来源归属的页面（手工页、来源被删的旧数据）单独归为一簇。 */
 const NONE_GROUP = '__none__'
+
+/** 空集合常量：没有悬停时不显示任何浮动标签，避免每次渲染都新建一个 Set。 */
+const EMPTY_IDS: Set<string> = new Set()
 
 function basename(filePath: string): string {
   const file = filePath.split('/').pop() ?? filePath
@@ -342,15 +347,16 @@ function labelBox(item: Placed): Box {
 const boxesOverlap = (a: Box, b: Box, pad = 2) =>
   a.x1 - pad < b.x2 && b.x1 - pad < a.x2 && a.y1 - pad < b.y2 && b.y1 - pad < a.y2
 
-/** 标签是否压到别的节点圆（用外接方框近似，偏保守）。 */
+/** 标签是否压到别的节点圆（用外接方框近似，偏保守，再留一点余量）。 */
 function labelHitsNode(placed: Placed[], box: Box, skipId: string): boolean {
+  const pad = 2
   for (const p of placed) {
     if (p.node.id === skipId) continue
     if (
-      box.x1 < p.x + p.r &&
-      p.x - p.r < box.x2 &&
-      box.y1 < p.y + p.r &&
-      p.y - p.r < box.y2
+      box.x1 - pad < p.x + p.r &&
+      p.x - p.r < box.x2 + pad &&
+      box.y1 - pad < p.y + p.r &&
+      p.y - p.r < box.y2 + pad
     ) {
       return true
     }
@@ -362,7 +368,7 @@ function labelHitsNode(placed: Placed[], box: Box, skipId: string): boolean {
  * 常显标签的挑选：按被引用次数从高到低贪心放置，与已放标签或别的节点圆相撞就跳过。
  * 这样「重要的先显示」，且显示出来的标签互不重叠；其余标签靠悬停邻域显示。
  */
-function pickLabels(placed: Placed[]): Set<string> {
+function pickLabels(placed: Placed[]): { labeledIds: Set<string>; labelBoxes: Box[] } {
   const keep = new Set<string>()
   const boxes: Box[] = []
   const candidates = [...placed].sort(
@@ -375,7 +381,7 @@ function pickLabels(placed: Placed[]): Set<string> {
     boxes.push(box)
     keep.add(item.node.id)
   }
-  return keep
+  return { labeledIds: keep, labelBoxes: boxes }
 }
 
 /** 每个来源簇的凸包边界与簇名位置。 */
@@ -488,7 +494,7 @@ function buildLayout(nodes: GraphNode[], edges: GraphData['edges']): Layout {
   separate(placed)
   fit(placed)
 
-  return { placed, clusters: buildClusters(placed), labeledIds: pickLabels(placed) }
+  return { placed, clusters: buildClusters(placed), ...pickLabels(placed) }
 }
 
 /** 全幅图谱：节点大小=被引用次数，按来源文档分簇；可拖拽/缩放/全屏，点节点打开页面。 */
@@ -501,6 +507,8 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
   const svgRef = useRef<SVGSVGElement | null>(null)
   const dragRef = useRef<{ view: Point; clientX: number; clientY: number } | null>(null)
   const movedRef = useRef(false)
+  /** 节点上按下时的客户端坐标：click 与它比对，位移过大说明是拖画布而非点击 */
+  const downRef = useRef<Point | null>(null)
 
   const layout = useMemo(() => buildLayout(graph.nodes, graph.edges), [graph.nodes, graph.edges])
   const positions = useMemo(
@@ -522,6 +530,30 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
 
   const hoveredItem = hovered === null ? null : positions.get(hovered) ?? null
   const hoveredGroup = hoveredItem?.group ?? null
+
+  // 悬停时额外冒出来的邻居标签：依然只放在空白处（不压节点圆、不压已显示的标签）。
+  // 否则标签会盖住圆点，而且「鼠标压住标签 → 标签被挤掉 → 又冒出来」来回抖动，点击也点不中。
+  const transientIds = useMemo(() => {
+    if (highlighted === null || hovered === null) return EMPTY_IDS
+    const boxes = [...layout.labelBoxes]
+    const keep = new Set<string>()
+    const candidates = layout.placed
+      .filter((item) => highlighted.has(item.node.id) && !layout.labeledIds.has(item.node.id))
+      .sort(
+        (a, b) =>
+          Number(a.node.id !== hovered) - Number(b.node.id !== hovered) ||
+          b.indegree - a.indegree ||
+          a.node.id.localeCompare(b.node.id),
+      )
+    for (const item of candidates) {
+      const box = labelBox(item)
+      if (boxes.some((other) => boxesOverlap(other, box))) continue
+      if (labelHitsNode(layout.placed, box, item.node.id)) continue
+      boxes.push(box)
+      keep.add(item.node.id)
+    }
+    return keep
+  }, [highlighted, hovered, layout])
 
   /** 客户端坐标 → SVG 视图坐标（viewBox 空间）：画布按 meet 等比缩放，必须走 CTM 反变换。 */
   const toView = useCallback((clientX: number, clientY: number): Point | null => {
@@ -583,12 +615,6 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
     if (!start) return
     dragRef.current = { view: start, clientX: event.clientX, clientY: event.clientY }
     movedRef.current = false
-    try {
-      // 极快的点击可能在这一刻指针已抬起，捕获失败不该中断拖动（指针还在画布上照样能拖）
-      event.currentTarget.setPointerCapture(event.pointerId)
-    } catch {
-      /* 忽略 */
-    }
   }
 
   const onPointerMove = (event: ReactPointerEvent<SVGSVGElement>) => {
@@ -599,6 +625,13 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
       if (Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) < DRAG_THRESHOLD) return
       movedRef.current = true
       setPanning(true)
+      try {
+        // 确认是拖动之后才捕获指针（拖出画布也不断），普通点击不捕获，
+        // 免得指针捕获把 click 事件重定向到 <svg>、导致点节点跳转失效
+        event.currentTarget.setPointerCapture(event.pointerId)
+      } catch {
+        /* 指针已抬起：忽略，靠 pointerleave 收尾 */
+      }
     }
     const current = toView(event.clientX, event.clientY)
     if (!current) return
@@ -614,8 +647,9 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
     }
   }
 
-  const showLabel = (id: string) =>
-    layout.labeledIds.has(id) || (highlighted !== null && highlighted.has(id))
+  const showLabel = (id: string) => layout.labeledIds.has(id) || transientIds.has(id)
+  /** 悬停才冒出来的标签不可命中：鼠标扫过时不会被它抢走 hover，也不会压着圆点抢点击 */
+  const isFloatLabel = (id: string) => !layout.labeledIds.has(id) && id !== hovered
   const tone = (id: string) => (highlighted === null ? '' : highlighted.has(id) ? ' is-active' : ' is-dim')
   const edgeTone = (from: string, to: string) =>
     highlighted === null ? '' : from === hovered || to === hovered ? ' is-active' : ' is-dim'
@@ -683,6 +717,7 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
         onPointerMove={onPointerMove}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
+        onPointerLeave={endDrag}
       >
         <g transform={`translate(${view.x.toFixed(2)} ${view.y.toFixed(2)}) scale(${view.k.toFixed(4)})`}>
           {layout.clusters.map((cluster) =>
@@ -723,6 +758,8 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
             </text>
           ))}
 
+          {/* 每个节点一个 <g>：标签与圆点同组，鼠标在两者之间移动不会触发
+              mouseleave/mouseenter 抖动；组内先画标签后画圆点，圆点永远压在标签上方 */}
           {layout.placed.map(({ node, x, y, r }) => (
             <g
               key={node.id}
@@ -733,9 +770,14 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
               onMouseLeave={() => setHovered(null)}
               onFocus={() => setHovered(node.id)}
               onBlur={() => setHovered(null)}
-              onClick={() => {
-                // 拖动结束后的 click 不应打开页面
-                if (!movedRef.current) onOpen(node.path)
+              onPointerDown={(event) => {
+                if (event.button === 0) downRef.current = { x: event.clientX, y: event.clientY }
+              }}
+              onClick={(event) => {
+                // 按下与抬起之间挪了位置说明是在拖画布，不当作点击
+                const down = downRef.current
+                if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) >= DRAG_THRESHOLD) return
+                onOpen(node.path)
               }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' || event.key === ' ') {
@@ -745,12 +787,17 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
               }}
             >
               <title>{`${titleOf(node)}（${node.path}）`}</title>
-              <circle cx={x} cy={y} r={r} fill={colorOf(node.type)} />
               {showLabel(node.id) && (
-                <text x={x} y={y - r - 5} textAnchor="middle">
+                <text
+                  className={isFloatLabel(node.id) ? 'is-float' : undefined}
+                  x={x}
+                  y={y - r - 5}
+                  textAnchor="middle"
+                >
                   {shorten(titleOf(node), LABEL_MAX)}
                 </text>
               )}
+              <circle cx={x} cy={y} r={r} fill={colorOf(node.type)} />
             </g>
           ))}
         </g>
