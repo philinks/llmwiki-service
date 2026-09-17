@@ -33,6 +33,23 @@ function asLimit(value: unknown, fallback: number, max: number): number {
 }
 
 /**
+ * 修正 multipart 文件名编码。
+ *
+ * multer 1.x 构造 busboy 时没传 defParamCharset，busboy 便用 nullDecoder 完全不解码，
+ * 于是 Content-Disposition 里 UTF-8 的文件名被按 latin1 逐字节映射，中文名变成
+ * `超节点.pdf` → `è¶\x85è\x8a\x82ç\x82¹.pdf` 这种乱码。
+ *
+ * 修法是把这个「latin1 字符串」还原成原始字节再按 UTF-8 解一次。两道保护：
+ *  - 只有出现 U+0080~U+00FF 才可能是被误解码的 UTF-8，纯 ASCII 直接放行；
+ *  - 解出来含替换符 U+FFFD 说明它本来就是正常的名字（例如已经带 é），保留原值。
+ */
+function decodeUploadName(name: string): string {
+  if (!/[\u0080-\u00ff]/.test(name)) return name;
+  const decoded = Buffer.from(name, 'latin1').toString('utf8');
+  return decoded.includes('\ufffd') ? name : decoded;
+}
+
+/**
  * 相对路径校验：拒绝绝对路径与含 `..` 的路径，防止写到 rawRoot 之外。
  * 合法则返回规范化后的相对路径，否则返回 null（由调用方回 400）。
  */
@@ -123,7 +140,7 @@ ingestRouter.post(
 
       const body = req.body as Record<string, unknown>;
       const projectName = asString(body.project) ?? 'default';
-      const relPath = safeRelativePath(asString(body.path) ?? file.originalname);
+      const relPath = safeRelativePath(asString(body.path) ?? decodeUploadName(file.originalname));
       if (!relPath) {
         res.status(400).json({ error: { message: 'invalid path: must be relative and must not contain ".."' } });
         return;
