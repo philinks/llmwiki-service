@@ -46,11 +46,17 @@ export async function processJob(job: ClaimedJob): Promise<void> {
   if (!text.trim()) throw new Error(`抽取文本为空，无法 ingest: ${source.path}`);
   jobLog.info('source extracted', { docType, chars: text.length });
 
-  // ---- 15 增量缓存：来源未变化则跳过，省下两次 LLM 调用 ----
+  // ---- 15 增量缓存：来源内容未变则跳过，省下两次 LLM 调用 ----
   await markProgress(job.id, 15, 'checking incremental cache');
-  if (cfg.ingest.incrementalCache && source.sha256) {
-    // sources.sha256 是「最近一次 ingest 时的内容哈希」：它非空、且本项目已存在由该 source
-    // 生成的页面，即说明这份来源已经编译过且内容未变（变更会带来新哈希并重建 job）。
+  if (
+    cfg.ingest.incrementalCache &&
+    source.sha256 &&
+    source.sha256 === source.ingested_sha256
+  ) {
+    // 判据是「当前内容哈希 == 上次成功 ingest 时的哈希」：上传/导入会立刻把 sources.sha256
+    // 更新为新内容的哈希，内容一变两者就不相等，必须重跑。若只判断「是否已有页面」，
+    // 改了内容再上传同一路径会被误判为未变化而永远不重编译。
+    // 页面存在性作为兜底：页面被人工清理过时应该重新编译，而不是继续跳过。
     const existing = await queryOne<{ id: string }>(
       `SELECT id FROM wiki_pages WHERE source_id = $1 AND project_id = $2 LIMIT 1`,
       [source.id, source.project_id],
@@ -61,6 +67,8 @@ export async function processJob(job: ClaimedJob): Promise<void> {
       jobLog.info('skipped: source unchanged (incremental cache hit)', { source: source.path });
       return;
     }
+  } else if (cfg.ingest.incrementalCache && source.ingested_sha256) {
+    jobLog.info('source content changed since last ingest; recompiling', { source: source.path });
   }
 
   // ---- 25 第 1 步 CoT：分析（只出 JSON） ----
@@ -158,7 +166,12 @@ export async function processJob(job: ClaimedJob): Promise<void> {
 
   // ---- 95 收尾：来源状态 + 操作历史 ----
   await markProgress(job.id, 95, 'finalizing');
-  await query(`UPDATE sources SET status = 'done' WHERE id = $1`, [source.id]);
+  // ingested_sha256 记的是「claim 时读到的那份内容」的哈希（第 10 步读的就是它）。
+  // 若 ingest 期间又有人上传了新内容，两者不等，下一个 job 会照常重跑，不会漏编译。
+  await query(`UPDATE sources SET status = 'done', ingested_sha256 = $2 WHERE id = $1`, [
+    source.id,
+    source.sha256,
+  ]);
   await appendLog(
     `ingest ${source.path} → ${pages.length} 页（doc_type=${docType}${parsed.truncated ? '，LLM 输出被截断' : ''}）`,
   );

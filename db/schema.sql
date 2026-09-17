@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS sources (
   path        TEXT NOT NULL,                         -- 相对 raw_root 的路径
   doc_type    TEXT,                                  -- pdf / md / txt / docx ...
   origin_url  TEXT,                                  -- 仅「粘贴 URL 导入」的来源非空，记录原文链接
-  sha256      TEXT,                                  -- 增量判断与去重
+  sha256      TEXT,                                  -- 当前内容的哈希（上传/导入时即更新）
+  ingested_sha256 TEXT,                              -- 最近一次成功 ingest 时的内容哈希，用于增量跳过
   size_bytes  BIGINT,
   status      TEXT NOT NULL DEFAULT 'pending',       -- pending/ingesting/done/failed
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),

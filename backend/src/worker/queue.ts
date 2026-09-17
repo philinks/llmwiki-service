@@ -36,6 +36,7 @@ const CLAIM_SQL = `
          s.path         AS s_path,
          s.doc_type     AS s_doc_type,
          s.sha256       AS s_sha256,
+         s.ingested_sha256 AS s_ingested_sha256,
          s.size_bytes   AS s_size_bytes,
          s.status       AS s_status
     FROM claimed c
@@ -55,6 +56,7 @@ type ClaimedRow = {
   s_path: string;
   s_doc_type: string | null;
   s_sha256: string | null;
+  s_ingested_sha256: string | null;
   s_size_bytes: string | null;
   s_status: string;
 };
@@ -77,6 +79,7 @@ export async function claimNextJob(): Promise<ClaimedJob | null> {
       path: row.s_path,
       doc_type: row.s_doc_type,
       sha256: row.s_sha256,
+      ingested_sha256: row.s_ingested_sha256,
       size_bytes: row.s_size_bytes,
       status: row.s_status,
     },

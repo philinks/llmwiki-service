@@ -13,6 +13,7 @@ export interface SourceRow {
   path: string;
   doc_type: string | null;
   sha256: string | null;
+  ingested_sha256: string | null;
   size_bytes: string | null;
   status: string;
 }

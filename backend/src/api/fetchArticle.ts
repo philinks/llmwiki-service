@@ -212,6 +212,10 @@ function createTurndown(baseUrl: string): TurndownService {
       const href = node.getAttribute('href') ?? '';
       const text = content.trim();
       if (!href || href.startsWith('#') || !text) return text;
+      // Cloudflare 会给邮箱链接注入 /cdn-cgi/l/email-protection#<每次都变的十六进制>：
+      // 既没有可读信息，又会让同一篇文章每次抓取算出不同的内容哈希，导致增量缓存永远命不中，
+      // 所以只保留可见文本、丢掉链接。
+      if (href.includes('/cdn-cgi/')) return text;
       let abs = href;
       try {
         abs = new URL(href, baseUrl).toString();
