@@ -1,0 +1,457 @@
+/**
+ * 开发态 mock 数据：后端未启动时由 src/api.ts 兜底使用，
+ * 保证 `npm run dev` 直接可跑，不出现报错页面。
+ */
+
+import type {
+  Citation,
+  GraphData,
+  Health,
+  JobItem,
+  PageContent,
+  PageMeta,
+  Project,
+  SearchResult,
+  SourceItem,
+} from './api'
+
+export function mockHealth(): Health {
+  return {
+    status: 'ok',
+    db: 'mock（未连接后端）',
+    llm: { baseUrl: 'http://llm-inference.llm-namespace.svc:8000/v1', chatModel: 'Qwen2.5-72B-Instruct' },
+    storage: 'memory://mock',
+    search: 'keyword+graph',
+  }
+}
+
+export function mockProjects(): Project[] {
+  return [
+    { id: 'default', name: 'default' },
+    { id: 'infra', name: 'infra-notes' },
+  ]
+}
+
+export function mockPages(): PageMeta[] {
+  return PAGES.map((page) => ({ ...page }))
+}
+
+interface MockPageSeed {
+  id: string
+  path: string
+  type: string
+  title: string
+  updatedAt: string
+  frontmatter: Record<string, unknown>
+  body: string
+  source?: { id: string; path: string }
+}
+
+const PAGES: MockPageSeed[] = [
+  {
+    id: 'page-index',
+    path: 'index.md',
+    type: 'overview',
+    title: '内容目录',
+    updatedAt: '2026-09-10T08:30:00Z',
+    frontmatter: { type: 'overview', title: '内容目录', tags: ['index'] },
+    body: [
+      '# 内容目录',
+      '',
+      '本 wiki 由 ingest worker 依据 raw/sources 增量生成，保持 Obsidian 兼容。',
+      '',
+      '## 概念',
+      '',
+      '- [[概念：持久化知识库]]',
+      '- [[概念：检索增强生成]]',
+      '- [[概念：四信号关联度]]',
+      '',
+      '## 实体与来源',
+      '',
+      '- [[LLM Wiki]]',
+      '- [[sources/2024-annual-report]]',
+      '',
+      '## 分析与对比',
+      '',
+      '- [[synthesis/rag-vs-wiki]]',
+      '- [[comparisons/关键词检索与向量检索]]',
+      '',
+    ].join('\n'),
+  },
+  {
+    id: 'page-overview',
+    path: 'overview.md',
+    type: 'overview',
+    title: '全局摘要',
+    updatedAt: '2026-09-12T09:05:00Z',
+    frontmatter: { type: 'overview', title: '全局摘要', tags: ['overview'] },
+    body: [
+      '# 全局摘要',
+      '',
+      '当前 vault 覆盖 3 个来源、9 个页面，主要围绕「知识编译一次、随来源更新」这一模式展开。',
+      '',
+      '与 RAG 的差异参见 [[synthesis/rag-vs-wiki]]，关联度计算参见 [[概念：四信号关联度]]。',
+      '',
+      '## 待审阅',
+      '',
+      '- [[comparisons/关键词检索与向量检索]] 中仍有未决结论。',
+      '',
+    ].join('\n'),
+  },
+  {
+    id: 'page-llm-wiki',
+    path: 'entities/llm-wiki.md',
+    type: 'entity',
+    title: 'LLM Wiki',
+    updatedAt: '2026-09-11T02:20:00Z',
+    frontmatter: {
+      type: 'entity',
+      title: 'LLM Wiki',
+      tags: ['llm', 'wiki', 'karpathy'],
+      source: 'raw/sources/default/karpathy-llm-wiki.md',
+    },
+    body: [
+      '# LLM Wiki',
+      '',
+      '一种将「阅读—编译—维护」交给 LLM 的持久化知识库模式，核心是三层结构：',
+      '不可变原始来源、LLM 生成的 Markdown wiki、以及约束写入的 schema。',
+      '',
+      '与 [[概念：检索增强生成]] 的区别在于：知识被编译一次并持续维护，而不是每次查询现场推理。',
+      '',
+      '来源：[[sources/2024-annual-report]]',
+      '',
+    ].join('\n'),
+    source: { id: 'src-1', path: 'raw/sources/default/karpathy-llm-wiki.md' },
+  },
+  {
+    id: 'page-persist',
+    path: 'concepts/持久化知识库.md',
+    type: 'concept',
+    title: '持久化知识库',
+    updatedAt: '2026-09-11T03:00:00Z',
+    frontmatter: { type: 'concept', title: '持久化知识库', tags: ['wiki', 'memory'] },
+    body: [
+      '# 持久化知识库',
+      '',
+      '把模型产出的结论落盘为可版本管理、可人工修订的文件，从而跨会话保留状态。',
+      '',
+      '实现载体通常是带 YAML frontmatter 与 [[wikilink]] 的 Markdown，例如 [[entities/llm-wiki]]。',
+      '',
+      '与 RAG 的对比参见 [[synthesis/rag-vs-wiki]]。',
+      '',
+    ].join('\n'),
+  },
+  {
+    id: 'page-rag',
+    path: 'concepts/检索增强生成.md',
+    type: 'concept',
+    title: '检索增强生成',
+    updatedAt: '2026-09-11T03:12:00Z',
+    frontmatter: { type: 'concept', title: '检索增强生成', tags: ['llm', 'rag'] },
+    body: [
+      '# 检索增强生成',
+      '',
+      'RAG 在查询时切分文档、做向量检索，再把候选片段拼进提示词。',
+      '',
+      '优点是无须预编译；缺点是无状态累积、跨会话遗忘、难以发现来源之间的矛盾。',
+      '',
+      '第一版检索不使用向量，仅关键词 + 图谱，参见 [[comparisons/关键词检索与向量检索]]。',
+      '',
+    ].join('\n'),
+  },
+  {
+    id: 'page-relevance',
+    path: 'concepts/四信号关联度.md',
+    type: 'concept',
+    title: '四信号关联度',
+    updatedAt: '2026-09-12T06:40:00Z',
+    frontmatter: { type: 'concept', title: '四信号关联度', tags: ['graph', 'relevance'] },
+    body: [
+      '# 四信号关联度',
+      '',
+      'score = 3.0 × directLink + 4.0 × sourceOverlap + 1.5 × adamicAdar + 1.0 × typeAffinity',
+      '',
+      '其中 sourceOverlap（共享同一原始来源）权重最高，体现「来源追溯 > 显式引用」的设计取向。',
+      '',
+      '相关：[[entities/llm-wiki]]、[[概念：持久化知识库]]',
+      '',
+    ].join('\n'),
+  },
+  {
+    id: 'page-source-annual',
+    path: 'sources/2024-annual-report.md',
+    type: 'source',
+    title: '2024 年度报告（来源摘要）',
+    updatedAt: '2026-09-09T10:00:00Z',
+    frontmatter: {
+      type: 'source',
+      title: '2024 年度报告（来源摘要）',
+      source: 'raw/sources/default/2024-annual-report.pdf',
+      tags: ['source', 'report'],
+    },
+    body: [
+      '# 2024 年度报告（来源摘要）',
+      '',
+      '该来源为只读原始材料，ingest 后产出 [[entities/llm-wiki]]、[[概念：持久化知识库]] 等页面。',
+      '',
+      '原文路径：raw/sources/default/2024-annual-report.pdf',
+      '',
+    ].join('\n'),
+    source: { id: 'src-1', path: 'raw/sources/default/2024-annual-report.pdf' },
+  },
+  {
+    id: 'page-synthesis',
+    path: 'synthesis/rag-vs-wiki.md',
+    type: 'synthesis',
+    title: 'RAG 与 Wiki 的取舍',
+    updatedAt: '2026-09-13T01:15:00Z',
+    frontmatter: { type: 'synthesis', title: 'RAG 与 Wiki 的取舍', tags: ['synthesis', 'rag', 'wiki'] },
+    body: [
+      '# RAG 与 Wiki 的取舍',
+      '',
+      '两者并非互斥：wiki 负责沉淀与互链，RAG 负责广覆盖召回。',
+      '',
+      '在本项目中，wiki 侧使用关键词 + 图谱（[[概念：四信号关联度]]）召回，暂不引入向量。',
+      '',
+      '相关页面：[[概念：检索增强生成]]、[[entities/llm-wiki]]',
+      '',
+    ].join('\n'),
+  },
+  {
+    id: 'page-comparison',
+    path: 'comparisons/关键词检索与向量检索.md',
+    type: 'comparison',
+    title: '关键词检索与向量检索',
+    updatedAt: '2026-09-13T02:30:00Z',
+    frontmatter: { type: 'comparison', title: '关键词检索与向量检索', tags: ['search', 'vector'] },
+    body: [
+      '# 关键词检索与向量检索',
+      '',
+      '| 维度 | 关键词 | 向量 |',
+      '| --- | --- | --- |',
+      '| 部署成本 | 低（DB 全文索引） | 高（embedding + 向量库） |',
+      '| 语义召回 | 弱 | 强 |',
+      '',
+      '第一版选择关键词，配合 [[概念：四信号关联度]] 做邻域重排。',
+      '',
+    ].join('\n'),
+  },
+]
+
+function seedByPath(path: string): MockPageSeed {
+  return (
+    PAGES.find((page) => page.path === path) ??
+    PAGES.find((page) => page.path === `${path}.md`) ?? {
+      id: `page-${path}`,
+      path,
+      type: 'concept',
+      title: path,
+      updatedAt: new Date().toISOString(),
+      frontmatter: { type: 'concept', title: path, tags: ['mock'] },
+      body: `# ${path}\n\n该页面来自 mock 数据，仅用于本地无后端时预览。\n`,
+    }
+  )
+}
+
+export function mockPageContent(path: string): PageContent {
+  const seed = seedByPath(path)
+  const related = PAGES.filter(
+    (page) => page.id !== seed.id && (page.type === seed.type || page.path.startsWith('concepts/')),
+  )
+    .slice(0, 3)
+    .map((page) => ({ id: page.id, path: page.path, title: page.title, score: 6.5 }))
+  const incoming = PAGES.filter(
+    (page) =>
+      page.id !== seed.id && (page.body.includes(seed.path) || page.body.includes(seed.title)),
+  )
+    .slice(0, 4)
+    .map((page) => ({ id: page.id, path: page.path, title: page.title }))
+
+  return {
+    id: seed.id,
+    path: seed.path,
+    type: seed.type,
+    title: seed.title,
+    frontmatter: seed.frontmatter,
+    body: seed.body,
+    source: seed.source ?? null,
+    related,
+    incoming,
+  }
+}
+
+const GRAPH_EDGES: Array<[string, string]> = [
+  ['page-index', 'page-overview'],
+  ['page-index', 'page-llm-wiki'],
+  ['page-index', 'page-persist'],
+  ['page-index', 'page-rag'],
+  ['page-index', 'page-relevance'],
+  ['page-llm-wiki', 'page-persist'],
+  ['page-llm-wiki', 'page-source-annual'],
+  ['page-persist', 'page-synthesis'],
+  ['page-rag', 'page-comparison'],
+  ['page-rag', 'page-synthesis'],
+  ['page-relevance', 'page-comparison'],
+  ['page-synthesis', 'page-comparison'],
+  ['page-source-annual', 'page-overview'],
+]
+
+const COMMUNITIES: Record<string, number> = {
+  'page-index': 0,
+  'page-overview': 0,
+  'page-llm-wiki': 1,
+  'page-persist': 1,
+  'page-source-annual': 1,
+  'page-rag': 2,
+  'page-relevance': 2,
+  'page-synthesis': 2,
+  'page-comparison': 2,
+}
+
+export function mockGraph(): GraphData {
+  return {
+    nodes: PAGES.map((page) => ({
+      id: page.id,
+      path: page.path,
+      type: page.type,
+      title: page.title,
+      community: COMMUNITIES[page.id] ?? 0,
+    })),
+    edges: GRAPH_EDGES.map(([from, to]) => ({ from, to })),
+  }
+}
+
+export function mockSearch(q: string, limit = 20): SearchResult {
+  const keyword = q.trim().toLowerCase()
+  const hits = PAGES.filter((page) => {
+    if (!keyword) return false
+    return (
+      page.title.toLowerCase().includes(keyword) ||
+      page.path.toLowerCase().includes(keyword) ||
+      page.body.toLowerCase().includes(keyword)
+    )
+  })
+    .slice(0, limit)
+    .map((page) => ({
+      id: page.id,
+      path: page.path,
+      type: page.type,
+      title: page.title,
+      snippet: snippetOf(page.body, keyword),
+      score: page.title.toLowerCase().includes(keyword) ? 9.4 : 5.2,
+    }))
+
+  return {
+    hits,
+    related: PAGES.filter((page) => page.type === 'concept')
+      .slice(0, 3)
+      .map((page) => ({ id: page.id, path: page.path, title: page.title, score: 4.1 })),
+  }
+}
+
+function snippetOf(body: string, keyword: string): string {
+  const lines = body.split('\n').filter((line) => line.trim() && !line.startsWith('#'))
+  const hit = lines.find((line) => line.toLowerCase().includes(keyword))
+  return (hit ?? lines[0] ?? '').trim().slice(0, 120)
+}
+
+export function mockSources(): SourceItem[] {
+  return [
+    {
+      id: 'src-1',
+      path: 'raw/sources/default/2024-annual-report.pdf',
+      docType: 'pdf',
+      status: 'done',
+      sizeBytes: 2483200,
+      createdAt: '2026-09-09T09:40:00Z',
+    },
+    {
+      id: 'src-2',
+      path: 'raw/sources/default/karpathy-llm-wiki.md',
+      docType: 'md',
+      status: 'done',
+      sizeBytes: 18400,
+      createdAt: '2026-09-11T02:05:00Z',
+    },
+    {
+      id: 'src-3',
+      path: 'raw/sources/default/design-principles.md',
+      docType: 'md',
+      status: 'ingesting',
+      sizeBytes: 9200,
+      createdAt: '2026-09-14T07:20:00Z',
+    },
+  ]
+}
+
+export function mockJobs(): JobItem[] {
+  return [
+    {
+      id: '1001',
+      sourceId: 'src-3',
+      state: 'running',
+      retries: 0,
+      progress: 45,
+      message: '第 1 步 CoT：分析来源主题与实体',
+      error: null,
+      sourcePath: 'raw/sources/default/design-principles.md',
+      updatedAt: '2026-09-14T07:24:00Z',
+    },
+    {
+      id: '1000',
+      sourceId: 'src-1',
+      state: 'failed',
+      retries: 1,
+      progress: 62,
+      message: '生成 wiki 页时流被截断',
+      error: 'LLM 响应超时（timeout_sec=300），已保留原始流',
+      sourcePath: 'raw/sources/default/2024-annual-report.pdf',
+      updatedAt: '2026-09-13T15:02:00Z',
+    },
+    {
+      id: '999',
+      sourceId: 'src-2',
+      state: 'done',
+      retries: 0,
+      progress: 100,
+      message: '已生成 4 个页面并更新图谱',
+      error: null,
+      sourcePath: 'raw/sources/default/karpathy-llm-wiki.md',
+      updatedAt: '2026-09-11T02:12:00Z',
+    },
+  ]
+}
+
+export function mockUploadResult(fileName: string, path?: string): {
+  sourceId: string
+  jobId: string
+  path: string
+} {
+  const stamp = Date.now()
+  return {
+    sourceId: `src-mock-${stamp}`,
+    jobId: `job-mock-${stamp}`,
+    path: path || `raw/sources/default/${fileName}`,
+  }
+}
+
+export function mockRetryResult(): { ok: boolean } {
+  return { ok: true }
+}
+
+export function mockChat(question: string): { citations: Citation[]; text: string } {
+  const citations: Citation[] = [
+    { id: 'page-llm-wiki', path: 'entities/llm-wiki.md', title: 'LLM Wiki' },
+    { id: 'page-persist', path: 'concepts/持久化知识库.md', title: '持久化知识库' },
+    { id: 'page-rag', path: 'concepts/检索增强生成.md', title: '检索增强生成' },
+    { id: 'page-synthesis', path: 'synthesis/rag-vs-wiki.md', title: 'RAG 与 Wiki 的取舍' },
+  ]
+  const text =
+    `（mock 回答）针对「${question}」，从当前 wiki 中共召回 ${citations.length} 个相关页面。\n\n` +
+    'LLM Wiki 把知识「编译一次」并持续维护：原始来源保持只读不可变，LLM 在其上生成带 ' +
+    '[[wikilink]] 与 YAML frontmatter 的 Markdown 页面，因此结论可以跨会话累积、可人工修订、可回溯到来源。\n\n' +
+    '与之相对，检索增强生成在每次查询时重新切分与检索，语义召回更强但状态无累积。' +
+    '本项目的第一版采用关键词检索 + 四信号图谱重排，暂不引入向量索引。\n\n' +
+    '上述内容为本地 mock 数据，连接后端后会基于真实 wiki 页面流式生成并附带引用。'
+  return { citations, text }
+}

@@ -1,0 +1,69 @@
+# 周期性图谱任务：重算社区（Louvain 简化实现）与内聚度，写回 wiki_communities。
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: graph-rebuild
+  labels:
+    app.kubernetes.io/name: llmwiki-graph
+    app.kubernetes.io/component: graph
+spec:
+  schedule: "0 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: llmwiki-graph
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            fsGroup: 1000
+          containers:
+            - name: graph-rebuild
+              image: harbor.internal/llmwiki/backend:0.1.0
+              command: ["node", "dist/worker/community-rebuild.js"]
+              env:
+                - name: NODE_ENV
+                  value: production
+                - name: CONFIG_DIR
+                  value: /etc/llmwiki
+                - name: DB_DSN
+                  valueFrom:
+                    secretKeyRef:
+                      name: llmwiki-secret
+                      key: DB_DSN
+                - name: LLM_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: llmwiki-secret
+                      key: LLM_API_KEY
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                - name: config
+                  mountPath: /etc/llmwiki
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+              resources:
+                requests:
+                  cpu: 200m
+                  memory: 256Mi
+                limits:
+                  cpu: "1"
+                  memory: 1Gi
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: llmwiki-data
+            - name: config
+              configMap:
+                name: llmwiki-config
+            - name: tmp
+              emptyDir: {}

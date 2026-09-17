@@ -1,0 +1,44 @@
+# 非敏感配置。整体挂载到容器的 /etc/llmwiki（CONFIG_DIR）。
+# 应用读取 llm-config.yaml；storage / ingest / search / api 四个键各作为独立文件被读取。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llmwiki-config
+data:
+  # ---- LLM：复用集群内已部署的 OpenAI 兼容推理服务 ----
+  # 实测服务：acc-nms-inference/qwen38-27c-lb（vLLM 0.25.1，模型 Qwen3.8-27B，max_model_len=242144）。
+  # 注意该模型是「推理模型」：会先流式输出思考过程再输出正文，因此：
+  #   - 客户端必须走流式（本服务所有 LLM 调用均为流式），非流式请求在思考期收不到任何字节，
+  #     会被 undici 默认 bodyTimeout(300s) 掐断，报出误导性的 "fetch failed"；
+  #   - max_tokens 要留足，思考过程同样消耗输出预算；timeout_sec 覆盖单步最长耗时（实测 step 2 约 176~225s）。
+  llm-config.yaml: |
+    provider: openai-compat
+    base_url: http://qwen38-27c-lb.acc-nms-inference.svc.cluster.local/v1
+    chat_model: Qwen3.8-27B
+    ingest_model: Qwen3.8-27B   # 可单独路由到更便宜的模型
+    stream: true                 # 必须保持 true，理由见上
+    timeout_sec: 900
+    max_tokens: 32768
+
+  # ---- 存储：raw / wiki / schema 均位于 RWX PV ----
+  storage: |
+    raw_root: /data/raw/sources
+    wiki_root: /data/wiki
+    schema_root: /data/schema
+
+  # ---- Ingest：串行队列 + 增量缓存 ----
+  ingest: |
+    concurrency: 1
+    retry_max: 3
+    incremental_cache: true
+    poll_interval_ms: 2000
+
+  # ---- 检索：第一版仅关键词 + 图谱，不做向量 ----
+  search: |
+    mode: keyword+graph
+    vector: false
+
+  # ---- API：内网无鉴权 ----
+  api: |
+    port: 8080
+    auth: none

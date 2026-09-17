@@ -1,0 +1,30 @@
+# 统一入口：kubectl apply -k .
+# 放在仓库根目录，是为了让 configMapGenerator 能直接引用 db/schema.sql 等构建产物之外的源文件
+# （kustomize 不允许引用 kustomization 根目录之外的文件）。
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: llmwiki
+
+resources:
+  - deploy/k8s/00-namespace.yaml
+  - deploy/k8s/01-configmap.yaml
+  - deploy/k8s/02-secret.yaml
+  - deploy/k8s/03-pvc.yaml
+  - deploy/k8s/04-pv-postgres.yaml
+  - deploy/k8s/10-postgres.yaml
+  - deploy/k8s/20-api.yaml
+  - deploy/k8s/30-worker.yaml
+  - deploy/k8s/40-frontend.yaml
+  - deploy/k8s/50-ingress.yaml
+  - deploy/k8s/60-cronjob-graph.yaml
+
+configMapGenerator:
+  # PostgreSQL 首次初始化时执行 /docker-entrypoint-initdb.d/schema.sql
+  - name: llmwiki-db-init
+    files:
+      - db/schema.sql
+
+generatorOptions:
+  # 固定名称，便于运维直接 kubectl exec / 查看；schema 变更仅对新数据目录生效
+  disableNameSuffixHash: true

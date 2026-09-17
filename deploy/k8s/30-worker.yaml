@@ -1,0 +1,104 @@
+# Ingest Worker：有状态、单副本串行（与设计文档的「持久化串行队列」语义一致）。
+# 若需并行：提高 replicas 即可（队列基于 DB 的 FOR UPDATE SKIP LOCKED，可安全竞争消费）。
+apiVersion: v1
+kind: Service
+metadata:
+  name: worker-svc
+  labels:
+    app.kubernetes.io/name: llmwiki-worker
+    app.kubernetes.io/component: worker
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: llmwiki-worker
+  ports:
+    - name: none
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: worker
+  labels:
+    app.kubernetes.io/name: llmwiki-worker
+    app.kubernetes.io/component: worker
+spec:
+  serviceName: worker-svc
+  replicas: 1
+  podManagementPolicy: OrderedReady
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: llmwiki-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: llmwiki-worker
+        app.kubernetes.io/component: worker
+    spec:
+      # 给正在执行的 ingest 留出收尾时间（避免中断 LLM 调用与落盘）
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: worker
+          image: harbor.internal/llmwiki/backend:0.1.0
+          command: ["node", "dist/worker/index.js"]
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: CONFIG_DIR
+              value: /etc/llmwiki
+            - name: DB_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: llmwiki-secret
+                  key: DB_DSN
+            - name: LLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: llmwiki-secret
+                  key: LLM_API_KEY
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /etc/llmwiki
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          # 拉起前校验 DB 连通性与 PV 可写
+          startupProbe:
+            exec:
+              command: ["node", "dist/worker/probe.js"]
+            failureThreshold: 30
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["node", "dist/worker/probe.js"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 10
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: llmwiki-data
+        - name: config
+          configMap:
+            name: llmwiki-config
+        - name: tmp
+          emptyDir:
+            sizeLimit: 2Gi

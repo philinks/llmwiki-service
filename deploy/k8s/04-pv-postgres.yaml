@@ -1,0 +1,62 @@
+# llmwiki 专属 PostgreSQL 的存储：静态 hostPath PV + Retain。
+#
+# 为什么不用 local-path 动态供给：
+#   1) 集群里 local-path 的 reclaimPolicy 是 Delete —— 误删 PVC 会连数据库数据一起删掉；
+#      静态 PV 设 Retain，删 PVC 只解绑、不删数据。
+#   2) 静态 PV 能显式钉住落脚节点与目录，容量按真实磁盘规划（local-path 的 size 只是声明，不做强制）。
+#
+# 为什么落本地盘而不是 JuiceFS：
+#   数据库依赖 fsync / O_DIRECT 语义，跑在网络文件系统（JuiceFS 后端是对象存储）上会有写放大与一致性风险。
+#   raw 原件与 wiki 页面这类"大文件、弱一致性"的数据才放 JuiceFS（见 03-pvc.yaml）。
+#
+# 注意 hostPath 的语义：数据只存在于某一个节点上，因此必须用 nodeAffinity 把 PV 连同 Pod 一起钉在该节点，
+# 否则 Pod 被调度到别的节点时会看到一份空目录，看起来就像"数据库被清空了"。
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: llmwiki-postgres-pv
+  labels:
+    app.kubernetes.io/name: llmwiki
+    app.kubernetes.io/component: postgres
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  # 空字符串表示"不走动态供给"，只参与静态绑定
+  storageClassName: ""
+  # claimRef 把该 PV 预留给唯一的 PVC。
+  # 不加会有一个真实的竞态：集群里已存在 3 个 Pending 的 PVC（kubeflow-user 下
+  # create-test-workspace / tensorflownote-workspace / test004），它们都是"sc 为空 + RWO + 3~5Gi"，
+  # 与本 PV（sc 为空 + RWO + 50Gi）完全匹配，PV 控制器可能把它绑给其中任意一个，
+  # 结果我们的 PVC 反而一直 Pending。claimRef 让绑定变成确定性的。
+  claimRef:
+    namespace: llmwiki
+    name: llmwiki-postgres-data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                # 换节点只改这一行（目录必须与该节点对应）
+                - lab308-super-server2
+  hostPath:
+    path: /data/llmwiki/postgres
+    type: DirectoryOrCreate      # 目录不存在时自动创建，省掉节点上手工 mkdir 的步骤
+---
+# 用 volumeName 精确指名上面的 PV，避免该 PV 被别的 PVC 抢先绑定。
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: llmwiki-postgres-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ""
+  volumeName: llmwiki-postgres-pv
+  resources:
+    requests:
+      storage: 50Gi

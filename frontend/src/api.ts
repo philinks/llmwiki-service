@@ -1,0 +1,487 @@
+/**
+ * 后端 API 封装。
+ *
+ * - 所有请求统一走 request()，便于集中处理错误与 mock 兜底。
+ * - 开发态（import.meta.env.DEV）或 VITE_MOCK=true 时，若后端不可达
+ *   （网络错误或 5xx），自动回退到 src/mock.ts 的示例数据，并通过
+ *   subscribeMock 把「当前为 mock 数据」的状态暴露给 UI。
+ * - 任意一次请求成功即视为后端已恢复，状态复位。
+ */
+
+import {
+  mockChat,
+  mockGraph,
+  mockHealth,
+  mockJobs,
+  mockPageContent,
+  mockPages,
+  mockProjects,
+  mockRetryResult,
+  mockSearch,
+  mockSources,
+  mockUploadResult,
+} from './mock'
+
+/* ------------------------------- 类型定义 ------------------------------- */
+
+export interface Health {
+  status: string
+  db: string
+  llm: { baseUrl: string; chatModel: string }
+  storage: string
+  search: string
+}
+
+export interface Project {
+  id: string
+  name: string
+}
+
+export interface PageMeta {
+  id: string
+  path: string
+  type: string
+  title: string
+  updatedAt: string
+}
+
+export interface SourceRef {
+  id: string
+  path: string
+}
+
+export interface RelatedPage {
+  id: string
+  path: string
+  title: string
+  score?: number
+}
+
+export interface IncomingPage {
+  id: string
+  path: string
+  title: string
+}
+
+export interface PageContent {
+  id: string
+  path: string
+  type: string
+  title: string
+  frontmatter: Record<string, unknown>
+  body: string
+  source: SourceRef | null
+  related: RelatedPage[]
+  incoming: IncomingPage[]
+}
+
+export interface GraphNode {
+  id: string
+  path: string
+  type: string
+  title: string
+  community: number
+}
+
+export interface GraphEdge {
+  from: string
+  to: string
+}
+
+export interface GraphData {
+  nodes: GraphNode[]
+  edges: GraphEdge[]
+}
+
+export interface SearchHit {
+  id: string
+  path: string
+  type: string
+  title: string
+  snippet: string
+  score: number
+}
+
+export interface SearchResult {
+  hits: SearchHit[]
+  related: RelatedPage[]
+}
+
+export interface SourceItem {
+  id: string
+  path: string
+  docType: string
+  status: string
+  sizeBytes: number
+  createdAt: string
+}
+
+export interface JobItem {
+  id: string
+  sourceId: string
+  state: string
+  retries: number
+  progress: number
+  message: string | null
+  error: string | null
+  sourcePath: string
+  updatedAt: string
+}
+
+export interface UploadResult {
+  sourceId: string
+  jobId: string
+  path: string
+}
+
+export interface OkResult {
+  ok: boolean
+}
+
+export interface Citation {
+  id: string
+  path: string
+  title: string
+}
+
+/** POST /api/chat 的 SSE 事件。 */
+export type ChatEvent =
+  | { type: 'citations'; items: Citation[] }
+  | { type: 'reasoning'; text: string }
+  | { type: 'delta'; text: string }
+  | { type: 'done' }
+  | { type: 'error'; message: string }
+
+export interface ChatHandlers {
+  onCitations?: (items: Citation[]) => void
+  onReasoning?: (text: string) => void
+  onDelta?: (text: string) => void
+  onDone?: () => void
+  onError?: (message: string) => void
+}
+
+/* ----------------------------- mock 兜底状态 ---------------------------- */
+
+const MOCK_ALLOWED = import.meta.env.DEV || import.meta.env.VITE_MOCK === 'true'
+
+let mockActive = false
+const mockListeners = new Set<(active: boolean) => void>()
+
+export function isMockActive(): boolean {
+  return mockActive
+}
+
+export function subscribeMock(listener: (active: boolean) => void): () => void {
+  mockListeners.add(listener)
+  return () => {
+    mockListeners.delete(listener)
+  }
+}
+
+function setMockActive(active: boolean): void {
+  if (mockActive === active) return
+  mockActive = active
+  mockListeners.forEach((listener) => listener(active))
+}
+
+/* -------------------------------- 工具函数 ------------------------------ */
+
+export class ApiError extends Error {
+  readonly status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+export function errMessage(error: unknown): string {
+  if (error instanceof Error) return error.message
+  return String(error)
+}
+
+export function formatTime(value?: string | null): string {
+  if (!value) return '-'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return date.toLocaleString('zh-CN', { hour12: false })
+}
+
+export function formatSize(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  let value = bytes
+  let index = 0
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024
+    index += 1
+  }
+  return `${value.toFixed(index === 0 ? 0 : 1)} ${units[index]}`
+}
+
+function isNetworkError(error: unknown): boolean {
+  // fetch 在网络层失败时抛 TypeError；代理目标不可达时浏览器也是这个错误。
+  return error instanceof TypeError
+}
+
+/** 统一请求：失败时按需回退 mock。 */
+async function request<T>(url: string, init: RequestInit, fallback: () => T): Promise<T> {
+  try {
+    const response = await fetch(url, init)
+    if (!response.ok) {
+      if (response.status >= 500 && MOCK_ALLOWED) {
+        setMockActive(true)
+        return fallback()
+      }
+      throw new ApiError(response.status, `请求失败：HTTP ${response.status} ${url}`)
+    }
+    const data = (await response.json()) as T
+    if (MOCK_ALLOWED) setMockActive(false)
+    return data
+  } catch (error) {
+    if (error instanceof ApiError) throw error
+    if (isNetworkError(error) && MOCK_ALLOWED) {
+      setMockActive(true)
+      return fallback()
+    }
+    throw error
+  }
+}
+
+function apiUrl(path: string, params: Record<string, string | number | undefined> = {}): string {
+  const query = new URLSearchParams()
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== undefined && value !== '') query.set(key, String(value))
+  })
+  const suffix = query.toString()
+  return suffix ? `${path}?${suffix}` : path
+}
+
+/* --------------------------------- REST -------------------------------- */
+
+export function getHealth(): Promise<Health> {
+  return request('/api/health', { headers: { Accept: 'application/json' } }, mockHealth)
+}
+
+export function getProjects(): Promise<Project[]> {
+  return request('/api/projects', { headers: { Accept: 'application/json' } }, mockProjects)
+}
+
+export function getPages(project: string): Promise<PageMeta[]> {
+  return request(
+    apiUrl('/api/pages', { project }),
+    { headers: { Accept: 'application/json' } },
+    mockPages,
+  )
+}
+
+export function getPageContent(project: string, path: string): Promise<PageContent> {
+  return request(
+    apiUrl('/api/pages/content', { project, path }),
+    { headers: { Accept: 'application/json' } },
+    () => mockPageContent(path),
+  )
+}
+
+export function getGraph(project: string): Promise<GraphData> {
+  return request(
+    apiUrl('/api/graph', { project }),
+    { headers: { Accept: 'application/json' } },
+    mockGraph,
+  )
+}
+
+export function search(project: string, q: string, limit = 20): Promise<SearchResult> {
+  return request(
+    apiUrl('/api/search', { project, q, limit }),
+    { headers: { Accept: 'application/json' } },
+    () => mockSearch(q, limit),
+  )
+}
+
+export function getSources(project: string): Promise<SourceItem[]> {
+  return request(
+    apiUrl('/api/sources', { project }),
+    { headers: { Accept: 'application/json' } },
+    mockSources,
+  )
+}
+
+export function getJobs(project: string): Promise<JobItem[]> {
+  return request(
+    apiUrl('/api/jobs', { project }),
+    { headers: { Accept: 'application/json' } },
+    mockJobs,
+  )
+}
+
+export function uploadSource(file: File, project: string, path?: string): Promise<UploadResult> {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('project', project)
+  if (path) form.append('path', path)
+  return request('/api/sources', { method: 'POST', body: form }, () =>
+    mockUploadResult(file.name, path),
+  )
+}
+
+export function retryJob(id: string): Promise<OkResult> {
+  return request(`/api/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST' }, mockRetryResult)
+}
+
+export function cancelJob(id: string): Promise<OkResult> {
+  return request(`/api/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }, mockRetryResult)
+}
+
+/* ------------------------------ SSE 聊天 ------------------------------- */
+
+const MOCK_DELTA_INTERVAL_MS = 30
+
+function dispatch(event: ChatEvent, handlers: ChatHandlers): void {
+  switch (event.type) {
+    case 'citations':
+      handlers.onCitations?.(Array.isArray(event.items) ? event.items : [])
+      break
+    case 'reasoning':
+      // 推理模型的思考过程：只用于展示「还在思考」，不进入正式回答正文
+      if (typeof event.text === 'string' && event.text) handlers.onReasoning?.(event.text)
+      break
+    case 'delta':
+      if (typeof event.text === 'string' && event.text) handlers.onDelta?.(event.text)
+      break
+    case 'done':
+      handlers.onDone?.()
+      break
+    case 'error':
+      handlers.onError?.(event.message || '生成失败')
+      break
+    default:
+      break
+  }
+}
+
+/** 从单个 SSE 事件块（以空行分隔）解析 data: 载荷。 */
+function parseEventBlock(block: string): ChatEvent | null {
+  const dataLines: string[] = []
+  for (const line of block.split('\n')) {
+    const trimmed = line.trimStart()
+    if (!trimmed.startsWith('data:')) continue
+    dataLines.push(trimmed.slice('data:'.length).trimStart())
+  }
+  if (dataLines.length === 0) return null
+  const raw = dataLines.join('\n').trim()
+  if (!raw) return null
+  if (raw === '[DONE]') return { type: 'done' }
+  try {
+    return JSON.parse(raw) as ChatEvent
+  } catch {
+    return null
+  }
+}
+
+/** 手动解析 SSE（POST 请求无法使用 EventSource）。 */
+async function readSSE(
+  body: ReadableStream<Uint8Array>,
+  handlers: ChatHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let doneSeen = false
+
+  const consume = (chunk: string) => {
+    let index = chunk.indexOf('\n\n')
+    while (index >= 0) {
+      const block = chunk.slice(0, index)
+      chunk = chunk.slice(index + 2)
+      const event = parseEventBlock(block)
+      if (event) {
+        if (event.type === 'done') doneSeen = true
+        dispatch(event, handlers)
+      }
+      index = chunk.indexOf('\n\n')
+    }
+    return chunk
+  }
+
+  try {
+    for (;;) {
+      if (signal?.aborted) return
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer = consume((buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n'))
+    }
+    const tail = parseEventBlock(buffer)
+    if (tail) {
+      if (tail.type === 'done') doneSeen = true
+      dispatch(tail, handlers)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+
+  if (!doneSeen) handlers.onDone?.()
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms)
+  })
+}
+
+/** 后端不可用时，按 ~30ms 逐字输出 mock 回答，模拟流式效果。 */
+async function mockChatStream(
+  question: string,
+  handlers: ChatHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  const answer = mockChat(question)
+  handlers.onCitations?.(answer.citations)
+  await delay(120)
+  for (const char of answer.text) {
+    if (signal?.aborted) return
+    handlers.onDelta?.(char)
+    await delay(MOCK_DELTA_INTERVAL_MS)
+  }
+  handlers.onDone?.()
+}
+
+export async function sendChat(
+  project: string,
+  question: string,
+  handlers: ChatHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  let fallbackToMock = !MOCK_ALLOWED
+  if (MOCK_ALLOWED) {
+    try {
+      const response = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify({ project, question }),
+        signal,
+      })
+      if (response.ok && response.body) {
+        setMockActive(false)
+        await readSSE(response.body, handlers, signal)
+        return
+      }
+      // 5xx / 代理不可达 → 走 mock；4xx 是真实业务错误，直接抛。
+      fallbackToMock = response.status >= 500
+      if (!fallbackToMock) {
+        throw new ApiError(response.status, `请求失败：HTTP ${response.status} /api/chat`)
+      }
+    } catch (error) {
+      if (error instanceof ApiError) throw error
+      if (!isNetworkError(error)) throw error
+      fallbackToMock = true
+    }
+  }
+
+  if (!fallbackToMock) throw new ApiError(500, '问答服务不可用')
+
+  setMockActive(true)
+  await mockChatStream(question, handlers, signal)
+}
