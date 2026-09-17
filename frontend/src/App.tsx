@@ -233,7 +233,7 @@ export default function App() {
         </section>
 
         <aside className="col col-right">
-          <ChatPanel project={project} onOpen={openPage} />
+          <ChatPanel project={project} pages={pages} onOpen={openPage} />
         </aside>
       </main>
     </div>

@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { errMessage, sendChat, type Citation } from '../api'
+import { errMessage, sendChat, type Citation, type PageMeta } from '../api'
+import WikiMarkdown from './WikiMarkdown'
 
 interface ChatPanelProps {
   project: string
+  /** 用于把回答里的 [[互链]] 解析成可跳转的页面；与中栏正文共用同一套解析规则。 */
+  pages: PageMeta[]
   onOpen: (path: string) => void
 }
 
@@ -16,7 +19,7 @@ interface Message {
   error?: boolean
 }
 
-export default function ChatPanel({ project, onOpen }: ChatPanelProps) {
+export default function ChatPanel({ project, pages, onOpen }: ChatPanelProps) {
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
   const [streaming, setStreaming] = useState(false)
@@ -141,12 +144,20 @@ export default function ChatPanel({ project, onOpen }: ChatPanelProps) {
               </details>
             )}
             <div className="msg-text">
-              {message.text ||
-                (message.role === 'assistant' && streaming
-                  ? message.reasoning
-                    ? '思考中…'
-                    : '生成中…'
-                  : '')}
+              {message.text ? (
+                // 回答是 Markdown（含 [[路径]] 引用标注），用紧凑排版渲染；用户输入保持原样
+                message.role === 'assistant' ? (
+                  <WikiMarkdown text={message.text} pages={pages} onOpen={onOpen} compact />
+                ) : (
+                  message.text
+                )
+              ) : message.role === 'assistant' && streaming ? (
+                message.reasoning ? (
+                  '思考中…'
+                ) : (
+                  '生成中…'
+                )
+              ) : null}
             </div>
           </div>
         ))}
