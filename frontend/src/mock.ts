@@ -20,8 +20,8 @@ export function mockHealth(): Health {
     status: 'ok',
     db: 'mock（未连接后端）',
     llm: { baseUrl: 'http://llm-inference.llm-namespace.svc:8000/v1', chatModel: 'Qwen2.5-72B-Instruct' },
-    storage: 'memory://mock',
-    search: 'keyword+graph',
+    storage: { rawRoot: '/data/mock/raw/sources', wikiRoot: '/data/mock/wiki' },
+    search: { mode: 'keyword+graph', vector: false },
   }
 }
 

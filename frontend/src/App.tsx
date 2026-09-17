@@ -231,8 +231,8 @@ export default function App() {
         <div className="topbar-right">
           {health && (
             <span className="muted status-line">
-              db: {health.db} · 模型: {health.llm.chatModel} · 存储: {health.storage} · 检索:{' '}
-              {health.search}
+              db: {health.db} · 模型: {health.llm.chatModel} · 存储: {health.storage.wikiRoot} · 检索:{' '}
+              {health.search.mode}{health.search.vector ? ' + 向量' : ''}
             </span>
           )}
           <label className="project-picker">

@@ -9,14 +9,15 @@ namespace: llmwiki
 resources:
   - deploy/k8s/00-namespace.yaml
   - deploy/k8s/01-configmap.yaml
-  - deploy/k8s/02-secret.yaml
+  # 不含 02-secret.yaml：该文件是敏感配置模板，需用 kubectl 单独创建（见文件头部说明），
+  # 否则每次 apply 都会把集群里已轮换的口令覆盖回占位值。
   - deploy/k8s/03-pvc.yaml
   - deploy/k8s/04-pv-postgres.yaml
   - deploy/k8s/10-postgres.yaml
   - deploy/k8s/20-api.yaml
   - deploy/k8s/30-worker.yaml
   - deploy/k8s/40-frontend.yaml
-  - deploy/k8s/50-ingress.yaml
+  # 不含 50-ingress.yaml：集群里没有可用的 IngressClass，入口改由 frontend-svc 的 LoadBalancer 承担
   - deploy/k8s/60-cronjob-graph.yaml
 
 configMapGenerator:

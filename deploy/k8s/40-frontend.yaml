@@ -1,4 +1,7 @@
 # 前端：Nginx 托管 React SPA（静态资源，无状态）。
+# 同时承担入口网关职责：集群里没有可用的 IngressClass（只有 istio-ingressgateway，未配 Gateway），
+# 因此这里直接用 LoadBalancer 暴露一个地址，/api/* 由容器内 Nginx 反代到 api-svc（见 frontend/nginx.conf），
+# 对浏览器保持同源。地址由 metallb 的 lb-pool（192.168.2.224/27）自动分配。
 apiVersion: v1
 kind: Service
 metadata:
@@ -7,7 +10,7 @@ metadata:
     app.kubernetes.io/name: llmwiki-frontend
     app.kubernetes.io/component: frontend
 spec:
-  type: ClusterIP
+  type: LoadBalancer
   selector:
     app.kubernetes.io/name: llmwiki-frontend
   ports:
@@ -33,9 +36,16 @@ spec:
         app.kubernetes.io/name: llmwiki-frontend
         app.kubernetes.io/component: frontend
     spec:
+      # Harbor 的 llmwiki 项目是私有的，需要拉取凭据（该 Secret 不在仓库里，见 deploy/k8s/02-secret.yaml 头部说明）
+      imagePullSecrets:
+        - name: harbor-registry-https
       containers:
         - name: frontend
-          image: harbor.internal/llmwiki/frontend:0.1.0
+          image: 192.168.2.78:30443/llmwiki/frontend:0.1.0
+          # 必须 Always：我们复用同一个版本 tag 反复覆盖推送，节点 containerd 会缓存旧 tag；
+          # 默认的 IfNotPresent 会让「重建 + 滚动重启」后新旧副本混用同一 tag 的不同内容，
+          # 表现为 Rollout 成功但部分 Pod 仍跑旧代码。
+          imagePullPolicy: Always
           ports:
             - name: http
               containerPort: 80

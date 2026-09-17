@@ -28,8 +28,11 @@ export interface Health {
   status: string
   db: string
   llm: { baseUrl: string; chatModel: string }
-  storage: string
-  search: string
+  // 注意：后端返回的是对象，不是字符串。此前这里误声明为 string，
+  // 而 mock 恰好在开发态返回字符串，于是 App.tsx 里直接渲染对象时只在
+  // 真实后端下才炸（React error #31：对象不能作为子节点）。
+  storage: { rawRoot: string; wikiRoot: string }
+  search: { mode: string; vector: boolean }
 }
 
 export interface Project {

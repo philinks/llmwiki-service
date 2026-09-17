@@ -20,13 +20,17 @@ spec:
             app.kubernetes.io/name: llmwiki-graph
         spec:
           restartPolicy: Never
+          imagePullSecrets:
+            - name: harbor-registry-https
           securityContext:
             runAsNonRoot: true
             runAsUser: 1000
             fsGroup: 1000
           containers:
             - name: graph-rebuild
-              image: harbor.internal/llmwiki/backend:0.1.0
+              image: 192.168.2.78:30443/llmwiki/backend:0.1.0
+              # 必须 Always：复用同一 tag 反复覆盖推送时，节点缓存会导致新旧内容不一致，详见 40-frontend.yaml
+              imagePullPolicy: Always
               command: ["node", "dist/worker/community-rebuild.js"]
               env:
                 - name: NODE_ENV

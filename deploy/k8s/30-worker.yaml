@@ -38,13 +38,18 @@ spec:
     spec:
       # 给正在执行的 ingest 留出收尾时间（避免中断 LLM 调用与落盘）
       terminationGracePeriodSeconds: 120
+      # Harbor 的 llmwiki 项目是私有的，需要拉取凭据（该 Secret 不在仓库里，见 deploy/k8s/02-secret.yaml 头部说明）
+      imagePullSecrets:
+        - name: harbor-registry-https
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
         fsGroup: 1000
       containers:
         - name: worker
-          image: harbor.internal/llmwiki/backend:0.1.0
+          image: 192.168.2.78:30443/llmwiki/backend:0.1.0
+          # 必须 Always：复用同一 tag 反复覆盖推送时，节点缓存会导致新旧副本内容不一致，详见 40-frontend.yaml
+          imagePullPolicy: Always
           command: ["node", "dist/worker/index.js"]
           env:
             - name: NODE_ENV
