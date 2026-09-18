@@ -23,6 +23,9 @@ const MAX_REDIRECTS = 5;
 /** 正文过短阈值：低于此值通常是反爬拦截页或需要 JS 渲染的空壳，导入它只会污染 wiki。 */
 const MIN_TEXT_CHARS = 200;
 
+/** 公众号文章域名：正文结构与普通站点不同，走定点提取（见 extractWechat）。 */
+const WECHAT_HOST = 'mp.weixin.qq.com';
+
 /** 伪装成桌面浏览器：部分站点对 Node 默认 UA 直接 403。 */
 const USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -240,11 +243,59 @@ function stripSiteSuffix(title: string, siteName: string | null | undefined): st
   return title.slice(0, -site.length).replace(/[\s\-–—_|·]+$/, '').trim();
 }
 
+/**
+ * 微信正文用「若干个 &nbsp;」做首行缩进，转成 Markdown 后是 4 个以上空格开头，
+ * 而 Markdown 里 4 空格 = 代码块，整篇会渲染成代码。这里把行首缩进清掉，
+ * 代码围栏内部的行不动（真代码块要保留缩进），列表/引用/表格行也不动（缩进是语法的一部分）。
+ */
+function stripIndentArtifacts(markdown: string): string {
+  let inFence = false;
+  const lines = markdown.replace(/\u00a0/g, ' ').split('\n').map((line) => {
+    if (/^\s*(```|~~~)/.test(line)) {
+      inFence = !inFence;
+      return line;
+    }
+    if (inFence) return line;
+    if (!/^\s{4,}\S/.test(line)) return line;
+    if (/^\s{4,}([-*+]|\d+[.)]|>|\||#)/.test(line)) return line;
+    return line.trimStart();
+  });
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * 公众号正文在 `#js_content` 里，而该节点默认是 `visibility: hidden`（页面脚本随后再把它改成可见）。
+ * Readability 会剔除不可见节点，于是只剩公众号/作者那一栏（实测 6729 字符的正文只抽出 13 字符），
+ * 所以 mp.weixin.qq.com 走定点提取，其余站点仍用 Readability。
+ */
+function extractWechat(doc: Document, url: string): { title: string; markdown: string } | null {
+  const content = doc.querySelector('#js_content');
+  if (!content) return null;
+  const title = (doc.querySelector('#activity-name')?.textContent ?? '').trim();
+  return { title, markdown: stripIndentArtifacts(createTurndown(url).turndown(content.innerHTML)) };
+}
+
 /** 用 Readability 提取正文骨架，再交给 Turndown 转 Markdown。 */
 function extractArticle(html: string, url: string): { title: string; markdown: string } {
   const dom = new JSDOM(html, { url });
   const doc = dom.window.document;
   try {
+    if (new URL(url).hostname.toLowerCase() === WECHAT_HOST) {
+      const wechat = extractWechat(doc, url);
+      if (wechat) return wechat;
+
+      // 抓取被限流/需验证时微信返回的不是文章页，正文节点根本不存在，给一句能照着做的提示
+      const blocked =
+        doc.querySelector('#js_verify') !== null ||
+        /环境异常|访问过于频繁|完成验证后即可继续访问/.test(doc.body?.textContent ?? '');
+      throw new ArticleFetchError(
+        blocked
+          ? '微信返回了验证页（服务端抓取被限流），请稍后重试，或在浏览器里打开后另存为文件上传'
+          : '未取到公众号正文，文章可能已删除或仅限在微信内打开，请改用上传文件',
+        422,
+      );
+    }
+
     const parsed = new Readability(doc).parse();
     // Readability 判断失败（页面结构异常）时退回整页 body：文本会脏一些，但好过直接导入失败。
     const contentHtml = parsed?.content ?? doc.body?.innerHTML ?? '';
