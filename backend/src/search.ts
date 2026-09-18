@@ -23,11 +23,13 @@ export interface SearchHit {
   graphScore: number;
   score: number;
   sourceId: string | null;
+  /** 所属领域：跨领域检索时前端用它分组/标注，单领域时也照常返回。 */
+  projectId: string;
 }
 
 export interface SearchResult {
   hits: SearchHit[];
-  related: Array<{ id: string; path: string; title: string | null; score: number }>;
+  related: Array<{ id: string; path: string; title: string | null; score: number; projectId: string | null }>;
 }
 
 /** 一次检索最多展开多少个词（约束 SQL 体积与命中噪声）。 */
@@ -96,18 +98,19 @@ interface CandidateRow {
   title: string | null;
   body: string | null;
   source_id: string | null;
+  project_id: string;
   keyword_score: string | number;
 }
 
 /**
  * $1 原始查询（用于英文 FTS 与整句精确短语加分）
  * $2 整句 ILIKE 模式
- * $3 project_id
+ * $3 project_id 数组（单领域一个元素，跨领域是全部领域）
  * $4 分词后的 ILIKE 模式数组（OR 展开）
  * $5 limit
  */
 const CANDIDATE_SQL = `
-  SELECT p.id, p.path, p.type, p.title, p.body, p.source_id,
+  SELECT p.id, p.path, p.type, p.title, p.body, p.source_id, p.project_id,
          ( CASE WHEN p.title ILIKE $2 THEN 2.0 ELSE 0 END
          + CASE WHEN p.path  ILIKE $2 THEN 1.5 ELSE 0 END
          + CASE WHEN p.body  ILIKE $2 THEN 1.0 ELSE 0 END
@@ -118,7 +121,7 @@ const CANDIDATE_SQL = `
          + 0.5 * ( SELECT count(*) FROM unnest($4::text[]) AS t(term) WHERE p.body  ILIKE t.term )
          ) AS keyword_score
     FROM wiki_pages p
-   WHERE p.project_id = $3
+   WHERE p.project_id = ANY($3::uuid[])
      AND ( EXISTS ( SELECT 1 FROM unnest($4::text[]) AS t(term)
                      WHERE p.title ILIKE t.term OR p.path ILIKE t.term OR p.body ILIKE t.term )
         OR to_tsvector('simple', coalesce(p.title, '') || ' ' || coalesce(p.body, ''))
@@ -141,19 +144,24 @@ function snippetOf(body: string | null, keyword: string, terms: string[]): strin
   return body.slice(0, 240);
 }
 
-export async function search(projectId: string, keyword: string, limit = 20): Promise<SearchResult> {
+export async function search(
+  projectIds: string | string[],
+  keyword: string,
+  limit = 20,
+): Promise<SearchResult> {
+  const ids = Array.isArray(projectIds) ? projectIds : [projectIds];
   const q = keyword.trim();
-  if (!q) return { hits: [], related: [] };
+  if (!q || ids.length === 0) return { hits: [], related: [] };
 
   // 分词：中文整句切 2-gram，英文按词；全部为空时退回整句
   const extracted = extractSearchTerms(q);
   const terms = extracted.length > 0 ? extracted : [q];
   const patterns = terms.map((t) => `%${t}%`);
 
-  const candidates = await query<CandidateRow>(CANDIDATE_SQL, [q, `%${q}%`, projectId, patterns, limit * 4]);
+  const candidates = await query<CandidateRow>(CANDIDATE_SQL, [q, `%${q}%`, ids, patterns, limit * 4]);
   if (candidates.length === 0) return { hits: [], related: [] };
 
-  const graph = await loadGraph(projectId);
+  const graph = await loadGraph(ids);
 
   // 图谱重排：一个候选页与其它候选页的互相关注度，作为命中质量的补充信号。
   // 注意 4-信号 relevance 是「与某一个页面」的成对分数：在候选集里两两求和会随候选数量线性放大，
@@ -178,6 +186,7 @@ export async function search(projectId: string, keyword: string, limit = 20): Pr
       graphScore,
       score: keywordScore + graphScore,
       sourceId: c.source_id,
+      projectId: c.project_id,
     };
   });
 
@@ -185,8 +194,13 @@ export async function search(projectId: string, keyword: string, limit = 20): Pr
   const top = hits.slice(0, limit);
 
   // 关联页：从 Top 命中出发沿图谱扩展（含「共享来源」的页面）
-  const relatedMap = new Map<string, { id: string; path: string; title: string | null; score: number }>();
-  const titleById = new Map(candidates.map((c) => [c.id, { path: c.path, title: c.title }]));
+  const relatedMap = new Map<
+    string,
+    { id: string; path: string; title: string | null; score: number; projectId: string | null }
+  >();
+  const titleById = new Map(
+    candidates.map((c) => [c.id, { path: c.path, title: c.title, projectId: c.project_id }]),
+  );
   for (const hit of top.slice(0, 5)) {
     for (const rel of relatedPages(graph, hit.id, 5)) {
       if (top.some((h) => h.id === rel.id)) continue;
@@ -198,16 +212,17 @@ export async function search(projectId: string, keyword: string, limit = 20): Pr
         path: known?.path ?? '',
         title: known?.title ?? null,
         score: rel.score,
+        projectId: known?.projectId ?? null,
       });
     }
   }
 
-  // 关联页可能来自候选集之外（如「共享来源但不含关键词」的页），需补全 path/title，
-  // 否则前端拿到的是一条无法跳转的空链接。
+  // 关联页可能来自候选集之外（如「共享来源但不含关键词」的页），需补全 path/title/project，
+  // 否则前端拿到的是一条无法跳转的空链接（跨领域视图下还会去错的领域找）。
   const missing = [...relatedMap.values()].filter((r) => r.path === '').map((r) => r.id);
   if (missing.length > 0) {
-    const filled = await query<{ id: string; path: string; title: string | null }>(
-      'SELECT id, path, title FROM wiki_pages WHERE id = ANY($1)',
+    const filled = await query<{ id: string; path: string; title: string | null; project_id: string }>(
+      'SELECT id, path, title, project_id FROM wiki_pages WHERE id = ANY($1)',
       [missing],
     );
     for (const row of filled) {
@@ -215,6 +230,7 @@ export async function search(projectId: string, keyword: string, limit = 20): Pr
       if (entry) {
         entry.path = row.path;
         entry.title = row.title;
+        entry.projectId = row.project_id;
       }
     }
   }

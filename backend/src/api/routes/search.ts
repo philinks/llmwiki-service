@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { search } from '../../search';
-import { resolveProjectId } from './health';
+import { resolveProjectScope } from './health';
 
 /** 关键词 + 图谱检索（设计文档 §4.4），直接复用 src/search.ts 的实现。 */
 
@@ -20,16 +20,19 @@ function asLimit(value: unknown, fallback: number, max: number): number {
   return Math.min(parsed, max);
 }
 
-/** GET /api/search?project=default&q=xxx&limit=20 —— 透传 { hits, related }。 */
+/**
+ * GET /api/search?project=default&q=xxx&limit=20 —— 透传 { hits, related }。
+ * project=* 时跨全部领域检索：命中与关联页都带上所属领域名，前端才能跳对地方。
+ */
 searchRouter.get('/search', async (req, res, next) => {
   try {
-    const projectName = asString(req.query.project) ?? 'default';
+    const requested = asString(req.query.project);
     const keyword = asString(req.query.q) ?? '';
     const limit = asLimit(req.query.limit, 20, 100);
 
-    const projectId = await resolveProjectId(projectName);
-    if (!projectId) {
-      res.status(404).json({ error: { message: `project not found: ${projectName}` } });
+    const scope = await resolveProjectScope(requested);
+    if (!scope) {
+      res.status(404).json({ error: { message: `project not found: ${requested ?? ''}` } });
       return;
     }
 
@@ -38,7 +41,14 @@ searchRouter.get('/search', async (req, res, next) => {
       return;
     }
 
-    res.json(await search(projectId, keyword, limit));
+    const result = await search(scope.ids, keyword, limit);
+    const nameOf = (projectId: string | null): string | null =>
+      projectId ? scope.nameById.get(projectId) ?? null : null;
+
+    res.json({
+      hits: result.hits.map((h) => ({ ...h, projectName: nameOf(h.projectId) })),
+      related: result.related.map((r) => ({ ...r, projectName: nameOf(r.projectId) })),
+    });
   } catch (err) {
     next(err);
   }

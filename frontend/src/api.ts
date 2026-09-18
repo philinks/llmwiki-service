@@ -10,16 +10,21 @@
 
 import {
   mockChat,
+  mockCreateProject,
+  mockDeleteProject,
   mockGraph,
+  mockGuidanceDefaults,
   mockHealth,
   mockImportResult,
   mockJobs,
   mockPageContent,
   mockPages,
+  mockProjectGuidance,
   mockProjects,
   mockRetryResult,
   mockSearch,
   mockSources,
+  mockUpdateProject,
   mockUploadResult,
 } from './mock'
 
@@ -36,8 +41,39 @@ export interface Health {
   search: { mode: string; vector: boolean }
 }
 
+/** 领域 = 项目：一个领域一份知识库，页面/来源/图谱/问答全部按领域隔离。 */
 export interface Project {
   id: string
+  name: string
+  pageCount?: number
+  sourceCount?: number
+}
+
+/** 「全部领域」的保留标识：搜索/图谱/问答支持跨领域。 */
+export const ALL_PROJECTS = '*'
+
+/** 某个领域生效的 guidance；领域自身留空时回退全局默认值。 */
+export interface ProjectGuidance {
+  id: string
+  name: string
+  purpose: string
+  schema: string
+  usingDefault: { purpose: boolean; schema: boolean }
+}
+
+export interface GuidanceDefaults {
+  purpose: string
+  schema: string
+}
+
+export interface ProjectUpdateResult {
+  ok: boolean
+  id: string
+  name: string
+}
+
+export interface ProjectDeleteResult {
+  ok: boolean
   name: string
 }
 
@@ -47,6 +83,9 @@ export interface PageMeta {
   type: string
   title: string
   updatedAt: string
+  // 跨领域视图下标记归属，前端据此按领域分组并跳到正确的领域打开
+  projectId?: string | null
+  projectName?: string | null
 }
 
 export interface SourceRef {
@@ -59,6 +98,7 @@ export interface RelatedPage {
   path: string
   title: string
   score?: number
+  projectName?: string | null
 }
 
 export interface IncomingPage {
@@ -89,6 +129,9 @@ export interface GraphNode {
   // 老后端不返回这两个字段，故可选。
   sourceId?: string | null
   sourcePath?: string | null
+  // 所属领域：跨领域视图下作为一级分簇（比来源簇大一层）
+  projectId?: string | null
+  projectName?: string | null
 }
 
 export interface GraphEdge {
@@ -108,6 +151,8 @@ export interface SearchHit {
   title: string
   snippet: string
   score: number
+  // 跨领域检索时用于标注与跳转；单领域检索后端也会带上
+  projectName?: string | null
 }
 
 export interface SearchResult {
@@ -164,6 +209,8 @@ export interface Citation {
   id: string
   path: string
   title: string
+  // 跨领域问答时标注引用来自哪个领域
+  projectName?: string | null
 }
 
 /** POST /api/chat 的 SSE 事件。 */
@@ -304,6 +351,65 @@ export function getHealth(): Promise<Health> {
 
 export function getProjects(): Promise<Project[]> {
   return request('/api/projects', { headers: { Accept: 'application/json' } }, mockProjects)
+}
+
+/**
+ * 新建领域。purpose/schema 留空表示沿用全局默认（由后端回退），不必显式复制一份默认文本。
+ * 重名后端返回 409，错误文案会透出到界面。
+ */
+export function createProject(name: string, purpose?: string, schema?: string): Promise<Project> {
+  return request(
+    '/api/projects',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, purpose, schema }),
+    },
+    () => mockCreateProject(name),
+  )
+}
+
+/** 更新领域：只传需要改的字段；改名不影响磁盘（分区用的是领域 id）。 */
+export function updateProject(
+  id: string,
+  patch: { name?: string; purpose?: string | null; schema?: string | null },
+): Promise<ProjectUpdateResult> {
+  return request(
+    `/api/projects/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+    () => mockUpdateProject(id, patch.name),
+  )
+}
+
+/** 删除领域：仅空领域可删（有来源或页面后端返回 409）。 */
+export function deleteProject(id: string): Promise<ProjectDeleteResult> {
+  return request(
+    `/api/projects/${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+    () => mockDeleteProject(id),
+  )
+}
+
+/** 某领域生效的 purpose / schema；usingDefault 标记该项是否落在全局默认上。 */
+export function getProjectGuidance(id: string): Promise<ProjectGuidance> {
+  return request(
+    `/api/projects/${encodeURIComponent(id)}/guidance`,
+    { headers: { Accept: 'application/json' } },
+    () => mockProjectGuidance(id),
+  )
+}
+
+/** 全局默认 guidance，供「新建领域」表单预填。 */
+export function getGuidanceDefaults(): Promise<GuidanceDefaults> {
+  return request(
+    '/api/projects/defaults',
+    { headers: { Accept: 'application/json' } },
+    mockGuidanceDefaults,
+  )
 }
 
 export function getPages(project: string): Promise<PageMeta[]> {

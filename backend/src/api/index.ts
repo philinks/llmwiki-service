@@ -6,6 +6,7 @@ import { chatRouter } from './routes/chat';
 import { healthRouter } from './routes/health';
 import { ingestRouter } from './routes/ingest';
 import { pagesRouter } from './routes/pages';
+import { projectsRouter } from './routes/projects';
 import { searchRouter } from './routes/search';
 
 /**
@@ -34,6 +35,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 });
 
 app.use('/api', healthRouter);
+app.use('/api', projectsRouter);
 app.use('/api', ingestRouter);
 app.use('/api', pagesRouter);
 app.use('/api', searchRouter);

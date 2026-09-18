@@ -4,7 +4,9 @@ import { dirname } from 'node:path';
 import { load as parseYaml } from 'js-yaml';
 import type { PoolClient } from 'pg';
 import { getConfig } from '../config';
+import { queryOne } from '../db';
 import { createLogger } from '../logger';
+import { projectWikiRoot } from '../storagePaths';
 import { resolveWithinRoot } from './extract';
 
 /**
@@ -101,24 +103,35 @@ async function writeAtomic(absPath: string, content: string | Buffer): Promise<v
   await rename(tmp, absPath);
 }
 
-/** 写入 wiki 文件（相对 wikiRoot），路径先做防穿越校验。 */
-export async function writeWikiFile(relPath: string, content: string): Promise<void> {
-  const abs = resolveWithinRoot(getConfig().storage.wikiRoot, relPath);
+/** 写入 wiki 文件（相对所属领域的 wiki 根目录），路径先做防穿越校验。 */
+export async function writeWikiFile(
+  projectId: string,
+  relPath: string,
+  content: string,
+): Promise<void> {
+  const abs = resolveWithinRoot(projectWikiRoot(projectId), relPath);
   await writeAtomic(abs, content);
 }
 
-/** 图片资产目录（相对 wikiRoot）。与页面文件分开，避免被当成 wiki 页。 */
+/** 图片资产目录（相对领域的 wiki 根目录）。与页面文件分开，避免被当成 wiki 页。 */
 export const ASSET_DIR = 'assets';
 
 /**
- * 落盘一张插图到 wiki/assets/<sourceId>/ 下，返回页面里引用它的相对路径。
+ * 落盘一张插图到 <领域 wiki 根>/assets/<sourceId>/ 下，返回页面里引用它的相对路径。
  *
  * 按来源 id 分目录而不是平铺：删除来源时把这一个目录删掉即可，不会误伤别的来源；
  * 文件名是内容哈希，所以重复 ingest 同一来源只会覆盖同名文件，不累积垃圾。
+ * 返回值是相对「领域 wiki 根」的路径，与 .md 文件同级，因此 Markdown 里的引用在
+ * 领域目录内依然能解析（Obsidian 打开该领域目录时图能正常显示）。
  */
-export async function writeWikiAsset(sourceId: string, name: string, data: Buffer): Promise<string> {
+export async function writeWikiAsset(
+  projectId: string,
+  sourceId: string,
+  name: string,
+  data: Buffer,
+): Promise<string> {
   const relPath = `${ASSET_DIR}/${sourceId}/${name}`;
-  await writeAtomic(resolveWithinRoot(getConfig().storage.wikiRoot, relPath), data);
+  await writeAtomic(resolveWithinRoot(projectWikiRoot(projectId), relPath), data);
   return relPath;
 }
 
@@ -245,9 +258,9 @@ export async function syncLinks(
   return resolved.size;
 }
 
-/** 追加一行操作历史到 wiki/log.md（带 ISO 时间戳）。 */
-export async function appendLog(text: string): Promise<void> {
-  const abs = resolveWithinRoot(getConfig().storage.wikiRoot, 'log.md');
+/** 追加一行操作历史到该领域的 log.md（带 ISO 时间戳）。 */
+export async function appendLog(projectId: string, text: string): Promise<void> {
+  const abs = resolveWithinRoot(projectWikiRoot(projectId), 'log.md');
   await mkdir(dirname(abs), { recursive: true });
   await appendFile(abs, `- ${new Date().toISOString()} ${text}\n`, 'utf8');
 }
@@ -260,8 +273,8 @@ async function readIfExists(absPath: string): Promise<string> {
   }
 }
 
-/** 读取 schemaRoot 下的 purpose.md / schema.md（不存在返回空串）。 */
-export async function readGuidance(): Promise<{ purpose: string; schema: string }> {
+/** 读取 schemaRoot 下的全局 purpose.md / schema.md（不存在返回空串）。 */
+async function readGlobalGuidance(): Promise<{ purpose: string; schema: string }> {
   const root = getConfig().storage.schemaRoot;
   const [purpose, schema] = await Promise.all([
     readIfExists(resolveWithinRoot(root, 'purpose.md')),
@@ -270,8 +283,8 @@ export async function readGuidance(): Promise<{ purpose: string; schema: string 
   return { purpose, schema };
 }
 
-/** 首次运行时自动创建默认 purpose.md / schema.md，然后返回其内容（供 ingest 作为 LLM 上下文）。 */
-export async function ensureGuidance(): Promise<{ purpose: string; schema: string }> {
+/** 首次运行时自动创建全局默认 purpose.md / schema.md，然后返回其内容。 */
+export async function ensureGlobalGuidance(): Promise<{ purpose: string; schema: string }> {
   const root = getConfig().storage.schemaRoot;
   const files: Array<[string, string]> = [
     ['purpose.md', DEFAULT_PURPOSE],
@@ -285,5 +298,28 @@ export async function ensureGuidance(): Promise<{ purpose: string; schema: strin
       log.info('created default guidance file', { file: abs });
     }
   }
-  return readGuidance();
+  return readGlobalGuidance();
+}
+
+/**
+ * 取某个领域的 guidance（供 ingest 作为 LLM 上下文）。
+ *
+ * 领域自己的 purpose_md / schema_md 非空时优先用它，留空则回退全局默认 —— 「没有特殊规则」
+ * 才是绝大多数领域的常态，不该逼着每个新领域都复制一份默认文本。
+ * 不传 projectId 时只返回全局默认（用于「新建领域」表单展示默认值）。
+ */
+export async function ensureGuidance(projectId?: string): Promise<{ purpose: string; schema: string }> {
+  const global = await ensureGlobalGuidance();
+  if (!projectId) return global;
+
+  const row = await queryOne<{ purpose_md: string | null; schema_md: string | null }>(
+    'SELECT purpose_md, schema_md FROM projects WHERE id = $1',
+    [projectId],
+  );
+  const own = (text: string | null | undefined): string | null =>
+    text && text.trim() ? text : null;
+  return {
+    purpose: own(row?.purpose_md) ?? global.purpose,
+    schema: own(row?.schema_md) ?? global.schema,
+  };
 }

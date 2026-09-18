@@ -8,7 +8,9 @@ interface PageViewProps {
   pages: PageMeta[]
   loading: boolean
   error: string | null
-  onOpen: (path: string) => void
+  /** 当前页所属领域；跨领域视图下用于正文互链的解析与跳转，以及页头标注 */
+  projectName?: string | null
+  onOpen: (path: string, projectName?: string | null) => void
 }
 
 /**
@@ -30,7 +32,14 @@ function renderValue(value: unknown): string {
   return String(value)
 }
 
-export default function PageView({ page, pages, loading, error, onOpen }: PageViewProps) {
+export default function PageView({
+  page,
+  pages,
+  loading,
+  error,
+  projectName = null,
+  onOpen,
+}: PageViewProps) {
   // 正文是 Markdown（内容 = 整页减去 frontmatter），渲染前去掉与页头重复的首行标题；
   // 互链解析与排版交给 WikiMarkdown（与对话栏共用同一套）
   const body = useMemo(() => {
@@ -50,6 +59,7 @@ export default function PageView({ page, pages, loading, error, onOpen }: PageVi
         <h1>{page.title || page.path}</h1>
         <div className="page-meta">
           <span className="badge">{page.type || 'unknown'}</span>
+          {projectName && <span className="badge domain-badge">{projectName}</span>}
           <code>{page.path}</code>
         </div>
       </header>
@@ -74,7 +84,7 @@ export default function PageView({ page, pages, loading, error, onOpen }: PageVi
 
       <section className="page-block">
         <h2>正文</h2>
-        <WikiMarkdown text={body} pages={pages} onOpen={onOpen} />
+        <WikiMarkdown text={body} pages={pages} onOpen={onOpen} preferProject={projectName} />
       </section>
 
       {page.source && (

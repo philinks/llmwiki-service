@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
+  ALL_PROJECTS,
   errMessage,
   getGraph,
   getHealth,
@@ -15,6 +16,7 @@ import {
   type Project,
 } from './api'
 import ChatPanel from './components/ChatPanel'
+import DomainDialog from './components/DomainDialog'
 import { GraphCanvas, GraphNodeList } from './components/GraphPanel'
 import IngestPanel from './components/IngestPanel'
 import KnowledgeTree from './components/KnowledgeTree'
@@ -34,8 +36,13 @@ const TABS: Array<{ key: LeftTab; label: string }> = [
 
 export default function App() {
   const [mockMode, setMockMode] = useState(isMockActive())
-  const [project, setProject] = useState('default')
+  /** 当前领域名，或 ALL_PROJECTS（全部领域，跨领域视图）。 */
+  const [project, setProject] = useState('')
   const [projects, setProjects] = useState<Project[]>([])
+  const [dialog, setDialog] = useState<{ open: boolean; project: Project | null }>({
+    open: false,
+    project: null,
+  })
   const [health, setHealth] = useState<Health | null>(null)
   const [pages, setPages] = useState<PageMeta[]>([])
   const [pagesLoading, setPagesLoading] = useState(true)
@@ -46,6 +53,8 @@ export default function App() {
   const [graphLoading, setGraphLoading] = useState(false)
   const [graphError, setGraphError] = useState<string | null>(null)
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
+  /** 当前打开页面所属领域：跨领域视图下它与下拉框选项不同，页面内的跳转要留在这一域内。 */
+  const [pageProject, setPageProject] = useState<string | null>(null)
   const [page, setPage] = useState<PageContent | null>(null)
   const [pageLoading, setPageLoading] = useState(false)
   const [pageError, setPageError] = useState<string | null>(null)
@@ -57,10 +66,13 @@ export default function App() {
     let alive = true
     getProjects()
       .then((list) => {
-        if (alive) setProjects(list)
+        if (!alive) return
+        setProjects(list)
+        // 不硬编码任何一个领域名：默认选中创建时间最早的那个（后端列表已按此排序）
+        setProject((current) => (current === '' ? list[0]?.name ?? '' : current))
       })
       .catch(() => {
-        // 项目列表不可用不影响主流程
+        // 领域列表不可用不影响主流程：接口不传 project 时后端会回退到最早的领域
       })
     getHealth()
       .then((data) => {
@@ -110,16 +122,36 @@ export default function App() {
     void loadGraph()
   }, [tab, loadGraph])
 
+  /** 切换领域：先前打开的页面属于旧领域，必须一起清掉，否则会看到「已切领域但内容没换」。 */
+  const selectDomain = useCallback((value: string) => {
+    setProject(value)
+    setSelectedPath(null)
+    setPageProject(null)
+    setPage(null)
+    setPageError(null)
+  }, [])
+
   const openPage = useCallback(
-    async (path: string) => {
+    async (path: string, projectName?: string | null) => {
+      // 页面一定属于某个具体领域：跨领域视图下来源会带上自己的领域名
+      const target = projectName ?? (project === ALL_PROJECTS ? '' : project)
       setCenterView('page')
       setSelectedPath(path)
-      setPageLoading(true)
+      setPageProject(target || null)
       setPageError(null)
+
+      if (!target) {
+        setPage(null)
+        setPageLoading(false)
+        setPageError('「全部领域」下无法确定要打开哪一页：请先在右上角选择一个具体领域')
+        return
+      }
+
+      setPageLoading(true)
       seqRef.current += 1
       const seq = seqRef.current
       try {
-        const content = await getPageContent(project, path)
+        const content = await getPageContent(target, path)
         if (seqRef.current !== seq) return
         setPage(content)
       } catch (err) {
@@ -139,12 +171,21 @@ export default function App() {
     setCenterView(key === 'graph' ? 'graph' : 'page')
   }
 
-  const changeProject = (value: string) => {
-    setProject(value)
-    setSelectedPath(null)
-    setPage(null)
-    setPageError(null)
-  }
+  /** 领域新建/改名/删除之后：刷新列表，并把选中项落到刚操作的领域（删除则回落到第一个）。 */
+  const onDomainChanged = useCallback(
+    async (name: string | null) => {
+      setDialog({ open: false, project: null })
+      let list: Project[] = []
+      try {
+        list = await getProjects()
+        setProjects(list)
+      } catch {
+        // 刷新失败时保留原列表，至少不让界面空掉
+      }
+      selectDomain(name ?? list[0]?.name ?? '')
+    },
+    [selectDomain],
+  )
 
   /** 图谱的「加载中 / 失败 / 空」三态左右两栏都要处理，抽出来避免重复。 */
   const renderGraph = (ready: (data: GraphData) => ReactNode) => {
@@ -154,7 +195,7 @@ export default function App() {
     return ready(graph)
   }
 
-  const projectOptions = projects.length > 0 ? projects : [{ id: 'default', name: 'default' }]
+  const currentProject = projects.find((item) => item.name === project) ?? null
 
   return (
     <div className="app">
@@ -171,15 +212,33 @@ export default function App() {
             </span>
           )}
           <label className="project-picker">
-            <span className="muted">项目</span>
-            <select value={project} onChange={(event) => changeProject(event.target.value)}>
-              {projectOptions.map((item) => (
-                <option key={item.id} value={item.id}>
+            <span className="muted">领域</span>
+            <select value={project} onChange={(event) => selectDomain(event.target.value)}>
+              <option value={ALL_PROJECTS}>全部领域</option>
+              {projects.map((item) => (
+                <option key={item.id} value={item.name}>
                   {item.name}
                 </option>
               ))}
+              {projects.length === 0 && <option value="">加载中…</option>}
             </select>
           </label>
+          {currentProject && (
+            <button
+              type="button"
+              className="link-button"
+              onClick={() => setDialog({ open: true, project: currentProject })}
+            >
+              领域设置
+            </button>
+          )}
+          <button
+            type="button"
+            className="link-button"
+            onClick={() => setDialog({ open: true, project: null })}
+          >
+            ＋ 新建领域
+          </button>
         </div>
       </header>
 
@@ -213,7 +272,14 @@ export default function App() {
                 <KnowledgeTree pages={pages} selectedPath={selectedPath} onSelect={openPage} />
               ))}
             {tab === 'search' && <SearchPanel project={project} onOpen={openPage} />}
-            {tab === 'ingest' && <IngestPanel project={project} onChanged={loadPages} />}
+            {tab === 'ingest' &&
+              (project === ALL_PROJECTS ? (
+                <p className="empty">
+                  导入必须落到具体领域：请先在右上角把「全部领域」换成某个领域，或新建一个领域。
+                </p>
+              ) : (
+                <IngestPanel project={project} onChanged={loadPages} />
+              ))}
             {tab === 'graph' && renderGraph((data) => <GraphNodeList graph={data} onOpen={openPage} />)}
           </div>
         </aside>
@@ -227,7 +293,9 @@ export default function App() {
               pages={pages}
               loading={pageLoading}
               error={pageError}
-              onOpen={openPage}
+              projectName={pageProject}
+              // 页面内的互链留在本页所属领域内跳转：跨领域视图下页面列表混着多个领域
+              onOpen={(path) => openPage(path, pageProject)}
             />
           )}
         </section>
@@ -236,6 +304,14 @@ export default function App() {
           <ChatPanel project={project} pages={pages} onOpen={openPage} />
         </aside>
       </main>
+
+      {dialog.open && (
+        <DomainDialog
+          project={dialog.project}
+          onClose={() => setDialog({ open: false, project: null })}
+          onChanged={onDomainChanged}
+        />
+      )}
     </div>
   )
 }

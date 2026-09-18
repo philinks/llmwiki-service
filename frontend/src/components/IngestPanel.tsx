@@ -170,7 +170,7 @@ export default function IngestPanel({ project, onChanged }: IngestPanelProps) {
           <input
             type="text"
             value={targetPath}
-            placeholder="raw/sources/default/report.pdf"
+            placeholder="相对本领域 raw 目录，例如 report.pdf"
             onChange={(event) => setTargetPath(event.target.value)}
           />
         </label>

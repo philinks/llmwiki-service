@@ -46,12 +46,6 @@ export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>)
   }
 }
 
-export async function getProjectIdByName(name: string): Promise<string> {
-  const row = await queryOne<{ id: string }>('SELECT id FROM projects WHERE name = $1', [name]);
-  if (!row) throw new Error(`project not found: ${name}`);
-  return row.id;
-}
-
 export async function closePool(): Promise<void> {
   await pool.end();
 }

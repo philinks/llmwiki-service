@@ -80,8 +80,10 @@ interface Placed {
   x: number
   y: number
   r: number
-  /** 分簇键：来源文档 id，无来源的页面统一为 NONE_GROUP */
+  /** 二级分簇键：领域 + 来源。同键的页面收成一团（簇心引力按它算） */
   group: string
+  /** 一级分簇键：领域。斥力分组与领域边界按它算 */
+  domain: string
   /** 入链数（被引用次数） */
   indegree: number
 }
@@ -94,11 +96,16 @@ interface Cluster {
   path: string | null
   labelX: number
   labelY: number
+  /** 一级领域框：面积更大、线型与配色都与来源框区分 */
+  kind: 'domain' | 'source'
 }
 
 interface Layout {
   placed: Placed[]
+  /** 来源簇（二级） */
   clusters: Cluster[]
+  /** 领域框（一级）；只有一个领域时为空数组，不画 */
+  domains: Cluster[]
   /** 常显标签的节点 id（已做互斥避让，保证不互相压住） */
   labeledIds: Set<string>
   /** 常显标签的包围盒，悬停标签避让时直接复用，免得重算 */
@@ -107,6 +114,12 @@ interface Layout {
 
 /** 无来源归属的页面（手工页、来源被删的旧数据）单独归为一簇。 */
 const NONE_GROUP = '__none__'
+
+/** 无领域归属的节点（老后端数据）归为一域，跨领域视图下显示为「未标注领域」。 */
+const NONE_DOMAIN = '__none__'
+
+/** 领域框的外扩距离比来源框更大，形成「大圈套小圈」的两级视觉层次。 */
+const DOMAIN_PAD_SCALE = 2.6
 
 /** 空集合常量：没有悬停时不显示任何浮动标签，避免每次渲染都新建一个 Set。 */
 const EMPTY_IDS: Set<string> = new Set()
@@ -123,6 +136,15 @@ function sourceLabelOf(key: string, members: Placed[]): string {
     if (path) return basename(path)
   }
   return '来源文档'
+}
+
+function domainLabelOf(key: string, members: Placed[]): string {
+  if (key === NONE_DOMAIN) return '未标注领域'
+  for (const member of members) {
+    const name = member.node.projectName
+    if (name) return name
+  }
+  return '领域'
 }
 
 /** Andrew monotone chain：返回逆时针凸包顶点。 */
@@ -183,6 +205,8 @@ function relax(placed: Placed[], edges: GraphData['edges'], ids: Set<string>): v
   const dys = new Float64Array(n)
   let temp = CANVAS / 8
   const cooling = temp / (iterations + 1)
+  // 只有一个领域时不做领域级收拢，保持单领域布局与原来一致
+  const multiDomain = new Set(placed.map((p) => p.domain)).size > 1
 
   for (let step = 0; step < iterations; step += 1) {
     dxs.fill(0)
@@ -190,15 +214,23 @@ function relax(placed: Placed[], edges: GraphData['edges'], ids: Set<string>): v
 
     // 每轮重算簇质心，用来把同簇节点收拢成团
     const centroids = new Map<string, { x: number; y: number; count: number }>()
+    const domainCentroids = new Map<string, { x: number; y: number; count: number }>()
     for (const p of placed) {
       const c = centroids.get(p.group) ?? { x: 0, y: 0, count: 0 }
       c.x += p.x
       c.y += p.y
       c.count += 1
       centroids.set(p.group, c)
+
+      const d = domainCentroids.get(p.domain) ?? { x: 0, y: 0, count: 0 }
+      d.x += p.x
+      d.y += p.y
+      d.count += 1
+      domainCentroids.set(p.domain, d)
     }
 
-    // 斥力：同簇减弱、异簇加强。只有边引力的话，跨簇的长边会把所有簇揉成一团。
+    // 斥力：同来源最弱、同领域次之、跨领域最强。
+    // 只有边引力的话，跨簇的长边会把所有簇揉成一团；跨领域再加强，领域之间才有明显留白。
     for (let i = 0; i < n; i += 1) {
       const a = placed[i]
       for (let j = i + 1; j < n; j += 1) {
@@ -213,7 +245,8 @@ function relax(placed: Placed[], edges: GraphData['edges'], ids: Set<string>): v
           d2 = dx * dx + dy * dy
         }
         const d = Math.sqrt(d2)
-        const f = ((k * k) / d) * (a.group === b.group ? 0.55 : 1.7)
+        const weight = a.group === b.group ? 0.55 : a.domain === b.domain ? 1.7 : 2.6
+        const f = ((k * k) / d) * weight
         const ux = dx / d
         const uy = dy / d
         dxs[i] += ux * f
@@ -239,13 +272,21 @@ function relax(placed: Placed[], edges: GraphData['edges'], ids: Set<string>): v
       dys[j] += uy * f
     }
 
-    // 簇心引力 + 轻微向心引力：防止孤立节点、外围小簇飘出画布
+    // 簇心引力 + 领域心引力 + 轻微向心引力：防止孤立节点、外围小簇飘出画布
     for (let i = 0; i < n; i += 1) {
       const p = placed[i]
       const c = centroids.get(p.group)
       if (c && c.count > 1) {
         dxs[i] += (c.x / c.count - p.x) * 0.05
         dys[i] += (c.y / c.count - p.y) * 0.05
+      }
+      // 跨领域时才收拢领域：否则领域会被更强的跨领域斥力甩成互不相干的小岛
+      if (multiDomain) {
+        const d = domainCentroids.get(p.domain)
+        if (d && d.count > 1) {
+          dxs[i] += (d.x / d.count - p.x) * 0.04
+          dys[i] += (d.y / d.count - p.y) * 0.04
+        }
       }
       dxs[i] += (center - p.x) * 0.012
       dys[i] += (center - p.y) * 0.012
@@ -408,6 +449,7 @@ function buildClusters(placed: Placed[]): Cluster[] {
         path: null,
         labelX: clamp(cx, CLUSTER_LABEL_HALF, CANVAS - CLUSTER_LABEL_HALF),
         labelY: cy - 34,
+        kind: 'source',
       })
       continue
     }
@@ -430,6 +472,64 @@ function buildClusters(placed: Placed[]): Cluster[] {
       path: blobPath(expanded),
       labelX: clamp(top.x, CLUSTER_LABEL_HALF, CANVAS - CLUSTER_LABEL_HALF),
       labelY: top.y - 8,
+      kind: 'source',
+    })
+  }
+
+  return clusters.sort((a, b) => b.size - a.size || a.key.localeCompare(b.key))
+}
+
+/**
+ * 领域框（一级）：把整个领域的所有节点罩进一个大圈，圈住里面各来源簇。
+ * 只有一个领域时返回空数组 —— 单领域视图下这一层没有信息量，画出来只是噪声。
+ */
+function buildDomainClusters(placed: Placed[]): Cluster[] {
+  const byDomain = new Map<string, Placed[]>()
+  for (const p of placed) {
+    const list = byDomain.get(p.domain)
+    if (list) list.push(p)
+    else byDomain.set(p.domain, [p])
+  }
+  if (byDomain.size <= 1) return []
+
+  const clusters: Cluster[] = []
+  for (const [key, members] of byDomain) {
+    const label = shorten(domainLabelOf(key, members), CLUSTER_LABEL_MAX)
+    const cx = members.reduce((sum, m) => sum + m.x, 0) / members.length
+    const cy = members.reduce((sum, m) => sum + m.y, 0) / members.length
+
+    // 成员太少时不画框（凸包退化成一条线），只把领域名标出来
+    if (members.length < 3) {
+      clusters.push({
+        key: `domain:${key}`,
+        label,
+        size: members.length,
+        path: null,
+        labelX: clamp(cx, CLUSTER_LABEL_HALF, CANVAS - CLUSTER_LABEL_HALF),
+        labelY: cy - 46,
+        kind: 'domain',
+      })
+      continue
+    }
+
+    const pad = (Math.max(...members.map((m) => m.r)) + CLUSTER_PAD) * DOMAIN_PAD_SCALE
+    const hull = convexHull(members.map((m) => ({ x: m.x, y: m.y })))
+    const expanded = hull.map((p) => {
+      const dx = p.x - cx
+      const dy = p.y - cy
+      const d = Math.hypot(dx, dy) || 1
+      return { x: p.x + (dx / d) * pad, y: p.y + (dy / d) * pad }
+    })
+    const top = expanded.reduce((best, p) => (p.y < best.y ? p : best), expanded[0])
+
+    clusters.push({
+      key: `domain:${key}`,
+      label,
+      size: members.length,
+      path: blobPath(expanded),
+      labelX: clamp(top.x, CLUSTER_LABEL_HALF, CANVAS - CLUSTER_LABEL_HALF),
+      labelY: top.y - 12,
+      kind: 'domain',
     })
   }
 
@@ -448,41 +548,70 @@ function buildLayout(nodes: GraphNode[], edges: GraphData['edges']): Layout {
   }
   const maxIndeg = Math.max(1, ...nodes.map((n) => indegree.get(n.id) ?? 0))
 
-  // 按来源文档分组：一次 ingest 产出的页面天然共享主题，比 Louvain 社区更符合「知识分区」直觉
-  const groups = new Map<string, GraphNode[]>()
+  // 一级按领域分组，二级按来源文档分组：一次 ingest 产出的页面天然共享主题，
+  // 比 Louvain 社区更符合「知识分区」直觉；领域再把这些主题簇归拢成更大的块。
+  const byDomain = new Map<string, GraphNode[]>()
   for (const node of nodes) {
-    const key = node.sourceId ?? NONE_GROUP
-    const list = groups.get(key)
+    const key = node.projectId ?? NONE_DOMAIN
+    const list = byDomain.get(key)
     if (list) list.push(node)
-    else groups.set(key, [node])
+    else byDomain.set(key, [node])
   }
-  // 大簇先排布；同尺寸时按 key 兜底，保证初始位置不依赖 Map 迭代顺序
-  const ordered = [...groups.entries()].sort(
+  // 大领域先排布；同尺寸时按 key 兜底，保证初始位置不依赖 Map 迭代顺序
+  const orderedDomains = [...byDomain.entries()].sort(
     (a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]),
   )
+  const multiDomain = orderedDomains.length > 1
 
   const placed: Placed[] = []
-  ordered.forEach(([key, members], groupIndex) => {
-    const angle = (2 * Math.PI * groupIndex) / ordered.length - Math.PI / 2
-    const ring = ordered.length === 1 ? 0 : CANVAS * (ordered.length === 2 ? 0.2 : 0.3)
-    const gx = center + ring * Math.cos(angle)
-    const gy = center + ring * Math.sin(angle)
-    // 簇内用金角螺旋铺开（被引用多的排在中心），起始角由簇 key 决定，保证确定性
-    const spread = Math.min(CANVAS * 0.17, 34 * Math.sqrt(members.length))
-    const sorted = [...members].sort(
-      (a, b) => (indegree.get(b.id) ?? 0) - (indegree.get(a.id) ?? 0) || a.id.localeCompare(b.id),
+  orderedDomains.forEach(([domain, domainNodes], domainIndex) => {
+    // 领域中心：多个领域时沿外圈均匀分布，只有一个领域时就是画布中心（与单领域布局一致）
+    const domainAngle = (2 * Math.PI * domainIndex) / orderedDomains.length - Math.PI / 2
+    const domainRing = multiDomain ? CANVAS * (orderedDomains.length === 2 ? 0.22 : 0.3) : 0
+    const cx = center + domainRing * Math.cos(domainAngle)
+    const cy = center + domainRing * Math.sin(domainAngle)
+
+    const groups = new Map<string, GraphNode[]>()
+    for (const node of domainNodes) {
+      const key = node.sourceId ?? NONE_GROUP
+      const list = groups.get(key)
+      if (list) list.push(node)
+      else groups.set(key, [node])
+    }
+    const ordered = [...groups.entries()].sort(
+      (a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]),
     )
-    sorted.forEach((node, index) => {
-      const radius = members.length === 1 ? 0 : spread * Math.sqrt((index + 0.6) / members.length)
-      const theta = index * 2.39996 + hash01(key) * Math.PI * 2
-      const count = indegree.get(node.id) ?? 0
-      placed.push({
-        node,
-        x: clamp(gx + radius * Math.cos(theta), 0, CANVAS),
-        y: clamp(gy + radius * Math.sin(theta), 0, CANVAS),
-        r: R_MIN + (R_MAX - R_MIN) * Math.sqrt(count / maxIndeg),
-        group: key,
-        indegree: count,
+    // 领域内各来源簇绕领域中心排一圈；单领域时沿用原来更大的半径，保持原布局观感
+    const innerRing = multiDomain
+      ? Math.min(CANVAS * 0.12, 26 * Math.sqrt(domainNodes.length))
+      : ordered.length === 1
+        ? 0
+        : CANVAS * (ordered.length === 2 ? 0.2 : 0.3)
+
+    ordered.forEach(([sourceKey, members], groupIndex) => {
+      const angle = (2 * Math.PI * groupIndex) / ordered.length - Math.PI / 2
+      const gx = cx + innerRing * Math.cos(angle)
+      const gy = cy + innerRing * Math.sin(angle)
+      // 簇内用金角螺旋铺开（被引用多的排在中心），起始角由簇 key 决定，保证确定性
+      const spread = multiDomain
+        ? Math.min(CANVAS * 0.09, 22 * Math.sqrt(members.length))
+        : Math.min(CANVAS * 0.17, 34 * Math.sqrt(members.length))
+      const sorted = [...members].sort(
+        (a, b) => (indegree.get(b.id) ?? 0) - (indegree.get(a.id) ?? 0) || a.id.localeCompare(b.id),
+      )
+      sorted.forEach((node, index) => {
+        const radius = members.length === 1 ? 0 : spread * Math.sqrt((index + 0.6) / members.length)
+        const theta = index * 2.39996 + hash01(`${domain}\u0000${sourceKey}`) * Math.PI * 2
+        const count = indegree.get(node.id) ?? 0
+        placed.push({
+          node,
+          x: clamp(gx + radius * Math.cos(theta), 0, CANVAS),
+          y: clamp(gy + radius * Math.sin(theta), 0, CANVAS),
+          r: R_MIN + (R_MAX - R_MIN) * Math.sqrt(count / maxIndeg),
+          group: `${domain}\u0000${sourceKey}`,
+          domain,
+          indegree: count,
+        })
       })
     })
   })
@@ -494,11 +623,23 @@ function buildLayout(nodes: GraphNode[], edges: GraphData['edges']): Layout {
   separate(placed)
   fit(placed)
 
-  return { placed, clusters: buildClusters(placed), ...pickLabels(placed) }
+  return {
+    placed,
+    clusters: buildClusters(placed),
+    domains: buildDomainClusters(placed),
+    ...pickLabels(placed),
+  }
 }
 
-/** 全幅图谱：节点大小=被引用次数，按来源文档分簇；可拖拽/缩放/全屏，点节点打开页面。 */
-export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path: string) => void }) {
+/** 全幅图谱：节点大小=被引用次数，按「领域 → 来源文档」两级分簇；可拖拽/缩放/全屏，点节点打开页面。 */
+export function GraphCanvas({
+  graph,
+  onOpen,
+}: {
+  graph: GraphData
+  // 节点带着所属领域，跨领域视图下要一起回传，否则点开会去错的领域找
+  onOpen: (path: string, projectName?: string | null) => void
+}) {
   const [hovered, setHovered] = useState<string | null>(null)
   const [view, setView] = useState({ k: 1, x: 0, y: 0 })
   const [panning, setPanning] = useState(false)
@@ -530,6 +671,7 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
 
   const hoveredItem = hovered === null ? null : positions.get(hovered) ?? null
   const hoveredGroup = hoveredItem?.group ?? null
+  const hoveredDomain = hoveredItem?.domain ?? null
 
   // 悬停时额外冒出来的邻居标签：依然只放在空白处（不压节点圆、不压已显示的标签）。
   // 否则标签会盖住圆点，而且「鼠标压住标签 → 标签被挤掉 → 又冒出来」来回抖动，点击也点不中。
@@ -655,8 +797,12 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
     highlighted === null ? '' : from === hovered || to === hovered ? ' is-active' : ' is-dim'
   const clusterTone = (key: string) =>
     hoveredGroup === null ? '' : hoveredGroup === key ? ' is-active' : ' is-dim'
+  // 领域框的 key 带 domain: 前缀，悬停时要按领域而不是来源判断激活
+  const domainTone = (key: string) =>
+    hoveredDomain === null ? '' : key === `domain:${hoveredDomain}` ? ' is-active' : ' is-dim'
 
   const dense = layout.labeledIds.size < layout.placed.length
+  const hint = layout.domains.length > 0 ? '虚线大框=领域、小框=来源文档' : '虚线框=来源文档'
 
   return (
     <div className="graph" ref={shellRef}>
@@ -664,13 +810,14 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
         <div className="graph-meta">
           <span className="muted">
             {graph.nodes.length} 个节点 · {graph.edges.length} 条边 · {layout.clusters.length} 个来源簇
+            {layout.domains.length > 0 ? ` · ${layout.domains.length} 个领域` : ''}
           </span>
           <span className="graph-hover muted">
             {hoveredItem
               ? `${titleOf(hoveredItem.node)}（${hoveredItem.node.path}）· 被引用 ${hoveredItem.indegree} 次`
               : dense
-                ? '大小=被引用次数，虚线框=来源文档；滚轮缩放、拖动平移，悬停看邻居'
-                : '大小=被引用次数，虚线框=来源文档；滚轮缩放、拖动平移，点击节点打开页面'}
+                ? `大小=被引用次数，${hint}；滚轮缩放、拖动平移，悬停看邻居`
+                : `大小=被引用次数，${hint}；滚轮缩放、拖动平移，点击节点打开页面`}
           </span>
         </div>
         <div className="graph-tools">
@@ -720,6 +867,17 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
         onPointerLeave={endDrag}
       >
         <g transform={`translate(${view.x.toFixed(2)} ${view.y.toFixed(2)}) scale(${view.k.toFixed(4)})`}>
+          {/* 领域框先画：来源框与节点都压在它上面，两级层次才看得出来 */}
+          {layout.domains.map((cluster) =>
+            cluster.path ? (
+              <path
+                key={`dhull-${cluster.key}`}
+                className={`graph-domain${domainTone(cluster.key)}`}
+                d={cluster.path}
+              />
+            ) : null,
+          )}
+
           {layout.clusters.map((cluster) =>
             cluster.path ? (
               <path
@@ -758,6 +916,19 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
             </text>
           ))}
 
+          {/* 领域名画在来源簇名之后，字号更大、压在最上层，作为「这是哪个知识领域」的锚点 */}
+          {layout.domains.map((cluster) => (
+            <text
+              key={`domain-label-${cluster.key}`}
+              className={`graph-domain-label${domainTone(cluster.key)}`}
+              x={cluster.labelX}
+              y={cluster.labelY}
+              textAnchor="middle"
+            >
+              {cluster.label}（{cluster.size}）
+            </text>
+          ))}
+
           {/* 每个节点一个 <g>：标签与圆点同组，鼠标在两者之间移动不会触发
               mouseleave/mouseenter 抖动；组内先画标签后画圆点，圆点永远压在标签上方 */}
           {layout.placed.map(({ node, x, y, r }) => (
@@ -777,16 +948,16 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
                 // 按下与抬起之间挪了位置说明是在拖画布，不当作点击
                 const down = downRef.current
                 if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) >= DRAG_THRESHOLD) return
-                onOpen(node.path)
+                onOpen(node.path, node.projectName)
               }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' || event.key === ' ') {
                   event.preventDefault()
-                  onOpen(node.path)
+                  onOpen(node.path, node.projectName)
                 }
               }}
             >
-              <title>{`${titleOf(node)}（${node.path}）`}</title>
+              <title>{`${titleOf(node)}（${node.path}）${node.projectName ? ` · ${node.projectName}` : ''}`}</title>
               {showLabel(node.id) && (
                 <text
                   className={isFloatLabel(node.id) ? 'is-float' : undefined}
@@ -806,38 +977,76 @@ export function GraphCanvas({ graph, onOpen }: { graph: GraphData; onOpen: (path
   )
 }
 
-/** 左栏节点清单：按类型分组，点击即打开对应页面。 */
-export function GraphNodeList({ graph, onOpen }: { graph: GraphData; onOpen: (path: string) => void }) {
-  const groups = useMemo(() => {
-    const map = new Map<string, GraphNode[]>()
+/** 左栏节点清单：按类型分组（跨领域时先按领域分组），点击即打开对应页面。 */
+export function GraphNodeList({
+  graph,
+  onOpen,
+}: {
+  graph: GraphData
+  onOpen: (path: string, projectName?: string | null) => void
+}) {
+  /** 领域 → 类型 → 节点；只有一个领域时外层直接摊平，与单领域视图一致。 */
+  const domains = useMemo(() => {
+    const byDomain = new Map<string, GraphNode[]>()
     for (const node of graph.nodes) {
-      const key = node.type || 'unknown'
-      const list = map.get(key)
+      const key = node.projectName ?? ''
+      const list = byDomain.get(key)
       if (list) list.push(node)
-      else map.set(key, [node])
+      else byDomain.set(key, [node])
     }
-    return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+
+    const typeGroups = (nodes: GraphNode[]) => {
+      const map = new Map<string, GraphNode[]>()
+      for (const node of nodes) {
+        const key = node.type || 'unknown'
+        const list = map.get(key)
+        if (list) list.push(node)
+        else map.set(key, [node])
+      }
+      return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+    }
+
+    const entries = [...byDomain.entries()].sort((a, b) => a[0].localeCompare(b[0], 'zh-CN'))
+    return entries.map(([name, nodes]) => ({ name, groups: typeGroups(nodes) }))
   }, [graph.nodes])
+
+  const singleDomain = domains.length <= 1
 
   return (
     <div className="panel-stack">
-      {groups.map(([type, nodes]) => (
-        <section className="sub-section" key={type}>
-          <h3>
-            <span className="legend-dot" style={{ background: colorOf(type) }} />
-            {labelOf(type)}（{nodes.length}）
-          </h3>
-          <ul className="link-list">
-            {nodes.map((node) => (
-              <li key={node.id}>
-                <button type="button" className="link-button" onClick={() => onOpen(node.path)}>
-                  {node.title || node.path}
-                </button>
-                <span className="muted">{node.path}</span>
-              </li>
-            ))}
-          </ul>
-        </section>
+      {domains.map((domain) => (
+        <div key={domain.name || '__unknown__'} className={singleDomain ? undefined : 'sub-domain'}>
+          {!singleDomain && (
+            <h2 className="tree-domain-title">
+              {domain.name || '未标注领域'}
+              <span className="tree-count">
+                {domain.groups.reduce((sum, [, nodes]) => sum + nodes.length, 0)}
+              </span>
+            </h2>
+          )}
+          {domain.groups.map(([type, nodes]) => (
+            <section className="sub-section" key={type}>
+              <h3>
+                <span className="legend-dot" style={{ background: colorOf(type) }} />
+                {labelOf(type)}（{nodes.length}）
+              </h3>
+              <ul className="link-list">
+                {nodes.map((node) => (
+                  <li key={node.id}>
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => onOpen(node.path, node.projectName)}
+                    >
+                      {node.title || node.path}
+                    </button>
+                    <span className="muted">{node.path}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ))}
+        </div>
       ))}
     </div>
   )

@@ -1,16 +1,16 @@
 import { createHash } from 'node:crypto';
 import { mkdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
-import { basename, dirname, extname, isAbsolute, join, normalize } from 'node:path';
+import { basename, dirname, extname, isAbsolute, normalize } from 'node:path';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
-import { getConfig } from '../../config';
 import { query, queryOne, withTransaction } from '../../db';
 import { createLogger } from '../../logger';
+import { projectRawRoot, projectWikiRoot } from '../../storagePaths';
 import { rebuildProjectCommunities } from '../../worker/community-rebuild';
 import { detectDocType, resolveWithinRoot } from '../../worker/extract';
 import { ASSET_DIR } from '../../worker/wikiStore';
 import { ArticleFetchError, articlePath, fetchArticle, type FetchedArticle } from '../fetchArticle';
-import { resolveProjectId } from './health';
+import { requireProjectId } from './health';
 
 /** 来源上传 + ingest job 队列相关路由（设计文档 §3.2 ingest 流）。 */
 
@@ -114,7 +114,8 @@ async function persistSource(opts: {
   originUrl?: string | null;
 }): Promise<QueuedSource> {
   // 1) 原始来源落盘（raw/sources 只读参与 ingest，永不改写）
-  const absPath = join(getConfig().storage.rawRoot, opts.relPath);
+  //    按领域 id 分目录：两个领域下同名文件是合法且常见的，平铺会互相覆盖
+  const absPath = resolveWithinRoot(projectRawRoot(opts.projectId), opts.relPath);
   await mkdir(dirname(absPath), { recursive: true });
   await writeFile(absPath, opts.content);
 
@@ -178,18 +179,15 @@ ingestRouter.post(
       }
 
       const body = req.body as Record<string, unknown>;
-      const projectName = asString(body.project) ?? 'default';
       const relPath = safeRelativePath(asString(body.path) ?? decodeUploadName(file.originalname));
       if (!relPath) {
         res.status(400).json({ error: { message: 'invalid path: must be relative and must not contain ".."' } });
         return;
       }
 
-      const projectId = await resolveProjectId(projectName);
-      if (!projectId) {
-        res.status(404).json({ error: { message: `project not found: ${projectName}` } });
-        return;
-      }
+      // 上传必须落到具体领域：来源与页面都按 project_id 归属，跨领域视图下无从下手
+      const projectId = await requireProjectId(asString(body.project), res);
+      if (!projectId) return;
 
       const created = await persistSource({
         projectId,
@@ -235,12 +233,8 @@ ingestRouter.post('/sources/url', async (req: Request, res: Response, next: Next
       return;
     }
 
-    const projectName = asString(body.project) ?? 'default';
-    const projectId = await resolveProjectId(projectName);
-    if (!projectId) {
-      res.status(404).json({ error: { message: `project not found: ${projectName}` } });
-      return;
-    }
+    const projectId = await requireProjectId(asString(body.project), res);
+    if (!projectId) return;
 
     // 抓取失败都是可解释的（超时/403/内网地址/正文过短），按 4xx 直接回给用户
     let article: FetchedArticle;
@@ -291,14 +285,10 @@ ingestRouter.post('/sources/url', async (req: Request, res: Response, next: Next
 /** GET /api/sources?project=default&limit=100 */
 ingestRouter.get('/sources', async (req, res, next) => {
   try {
-    const projectName = asString(req.query.project) ?? 'default';
     const limit = asLimit(req.query.limit, 100, 500);
 
-    const projectId = await resolveProjectId(projectName);
-    if (!projectId) {
-      res.status(404).json({ error: { message: `project not found: ${projectName}` } });
-      return;
-    }
+    const projectId = await requireProjectId(asString(req.query.project), res);
+    if (!projectId) return;
 
     const rows = await query<SourceListRow>(
       `SELECT id, path, doc_type, status, size_bytes, origin_url, created_at
@@ -360,14 +350,17 @@ ingestRouter.get('/sources/:id/file', async (req, res, next) => {
       return;
     }
 
-    const row = await queryOne<{ path: string }>('SELECT path FROM sources WHERE id = $1', [id]);
+    const row = await queryOne<{ path: string; project_id: string }>(
+      'SELECT path, project_id FROM sources WHERE id = $1',
+      [id],
+    );
     if (!row) {
       res.status(404).json({ error: { message: `source not found: ${id}` } });
       return;
     }
 
     // path 来自 DB，但仍按防穿越解析一次：DB 被写入过异常路径时不该读出任意外面的文件
-    const abs = resolveWithinRoot(getConfig().storage.rawRoot, row.path);
+    const abs = resolveWithinRoot(projectRawRoot(row.project_id), row.path);
     const info = await stat(abs).catch(() => null);
     if (!info?.isFile()) {
       res.status(404).json({ error: { message: `原始文件不存在：${row.path}` } });
@@ -395,14 +388,10 @@ ingestRouter.get('/sources/:id/file', async (req, res, next) => {
 /** GET /api/jobs?project=default&limit=50 —— ingest 队列进度（join sources 取来源路径）。 */
 ingestRouter.get('/jobs', async (req, res, next) => {
   try {
-    const projectName = asString(req.query.project) ?? 'default';
     const limit = asLimit(req.query.limit, 50, 500);
 
-    const projectId = await resolveProjectId(projectName);
-    if (!projectId) {
-      res.status(404).json({ error: { message: `project not found: ${projectName}` } });
-      return;
-    }
+    const projectId = await requireProjectId(asString(req.query.project), res);
+    if (!projectId) return;
 
     const rows = await query<JobListRow>(
       `SELECT j.id, j.source_id, j.state, j.retries, j.progress, j.message, j.error,
@@ -531,10 +520,9 @@ ingestRouter.delete('/jobs/:id', async (req, res, next) => {
       await client.query(`DELETE FROM sources WHERE id = $1`, [job.source_id]);
     });
 
-    const { rawRoot, wikiRoot } = getConfig().storage;
     const targets = [
-      resolveWithinRoot(rawRoot, job.path),
-      ...pages.map((page) => resolveWithinRoot(wikiRoot, page.path)),
+      resolveWithinRoot(projectRawRoot(job.project_id), job.path),
+      ...pages.map((page) => resolveWithinRoot(projectWikiRoot(job.project_id), page.path)),
     ];
     let deletedFiles = 0;
     for (const target of targets) {
@@ -542,7 +530,10 @@ ingestRouter.delete('/jobs/:id', async (req, res, next) => {
     }
 
     // 该来源的插图整目录删掉：assets 按来源 id 分目录，所以这里不会误伤别的来源的图
-    const assetsDir = resolveWithinRoot(wikiRoot, `${ASSET_DIR}/${job.source_id}`);
+    const assetsDir = resolveWithinRoot(
+      projectWikiRoot(job.project_id),
+      `${ASSET_DIR}/${job.source_id}`,
+    );
     await rm(assetsDir, { recursive: true, force: true }).catch((err: unknown) => {
       log.warn('delete assets dir failed', { dir: assetsDir, err: String(err) });
     });

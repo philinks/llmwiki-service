@@ -6,7 +6,7 @@ interface ChatPanelProps {
   project: string
   /** 用于把回答里的 [[互链]] 解析成可跳转的页面；与中栏正文共用同一套解析规则。 */
   pages: PageMeta[]
-  onOpen: (path: string) => void
+  onOpen: (path: string, projectName?: string | null) => void
 }
 
 interface Message {
@@ -129,10 +129,13 @@ export default function ChatPanel({ project, pages, onOpen }: ChatPanelProps) {
                     key={citation.id}
                     type="button"
                     className="citation"
-                    title={citation.path}
-                    onClick={() => onOpen(citation.path)}
+                    title={`${citation.projectName ? `${citation.projectName} · ` : ''}${citation.path}`}
+                    onClick={() => onOpen(citation.path, citation.projectName)}
                   >
                     {citation.title || citation.path}
+                    {citation.projectName && (
+                      <span className="citation-domain">{citation.projectName}</span>
+                    )}
                   </button>
                 ))}
               </div>

@@ -6,11 +6,15 @@
 import type {
   Citation,
   GraphData,
+  GuidanceDefaults,
   Health,
   JobItem,
   PageContent,
   PageMeta,
   Project,
+  ProjectDeleteResult,
+  ProjectGuidance,
+  ProjectUpdateResult,
   SearchResult,
   SourceItem,
 } from './api'
@@ -25,15 +29,57 @@ export function mockHealth(): Health {
   }
 }
 
+/** mock 领域：id 用固定 UUID 形状，避免前端把它当成真实 id 去做其他请求时形态不符。 */
+const MOCK_PROJECTS: Project[] = [
+  { id: '11111111-1111-4111-8111-111111111111', name: '光通信', pageCount: 9, sourceCount: 3 },
+  { id: '22222222-2222-4222-8222-222222222222', name: 'AI 基础设施', pageCount: 0, sourceCount: 0 },
+]
+
 export function mockProjects(): Project[] {
-  return [
-    { id: 'default', name: 'default' },
-    { id: 'infra', name: 'infra-notes' },
-  ]
+  return MOCK_PROJECTS.map((project) => ({ ...project }))
+}
+
+export function mockCreateProject(name: string): Project {
+  return { id: `mock-${Date.now()}`, name, pageCount: 0, sourceCount: 0 }
+}
+
+export function mockUpdateProject(id: string, name?: string): ProjectUpdateResult {
+  const known = MOCK_PROJECTS.find((project) => project.id === id)
+  return { ok: true, id, name: name ?? known?.name ?? id }
+}
+
+export function mockDeleteProject(id: string): ProjectDeleteResult {
+  const known = MOCK_PROJECTS.find((project) => project.id === id)
+  return { ok: true, name: known?.name ?? id }
+}
+
+export function mockProjectGuidance(id: string): ProjectGuidance {
+  const known = MOCK_PROJECTS.find((project) => project.id === id)
+  const defaults = mockGuidanceDefaults()
+  return {
+    id,
+    name: known?.name ?? id,
+    purpose: defaults.purpose,
+    schema: defaults.schema,
+    // mock 一律视为「用全局默认」，界面上的默认值提示因此可见
+    usingDefault: { purpose: true, schema: true },
+  }
+}
+
+export function mockGuidanceDefaults(): GuidanceDefaults {
+  return {
+    purpose: '把原始来源编译为可追溯、可人工修订的持久化知识库。',
+    schema: '页面类型：concept / entity / source / synthesis / comparison；正文用 [[wikilink]] 互链。',
+  }
 }
 
 export function mockPages(): PageMeta[] {
-  return PAGES.map((page) => ({ ...page }))
+  // mock 页面统一归到第一个领域：单领域视图行为不变，切到「全部领域」时分组也不会落空
+  return PAGES.map((page) => ({
+    ...page,
+    projectId: MOCK_PROJECTS[0]?.id ?? null,
+    projectName: MOCK_PROJECTS[0]?.name ?? null,
+  }))
 }
 
 interface MockPageSeed {
@@ -318,6 +364,8 @@ export function mockGraph(): GraphData {
       community: COMMUNITIES[page.id] ?? 0,
       sourceId: page.source?.id ?? null,
       sourcePath: page.source?.path ?? null,
+      projectId: MOCK_PROJECTS[0]?.id ?? null,
+      projectName: MOCK_PROJECTS[0]?.name ?? null,
     })),
     edges: GRAPH_EDGES.map(([from, to]) => ({ from, to })),
   }

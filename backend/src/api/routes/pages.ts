@@ -1,13 +1,13 @@
 import { readFile } from 'node:fs/promises';
 import { Router } from 'express';
-import { getConfig } from '../../config';
 import { query, queryOne } from '../../db';
 import { relatedPages } from '../../graph/relevance';
 import { loadGraph } from '../../graph/store';
+import { projectWikiRoot } from '../../storagePaths';
 import type { WikiPageRow } from '../../types';
 import { resolveWithinRoot } from '../../worker/extract';
 import { ASSET_DIR } from '../../worker/wikiStore';
-import { resolveProjectId } from './health';
+import { resolveProjectScope, requireProjectId } from './health';
 
 /** wiki 页面浏览 + 知识图谱（设计文档 §4.1.2 / §4.4）。 */
 
@@ -32,6 +32,7 @@ interface PageListRow {
   type: string | null;
   title: string | null;
   updated_at: Date;
+  project_id: string;
 }
 
 interface PageMetaLite {
@@ -40,23 +41,24 @@ interface PageMetaLite {
   title: string | null;
 }
 
-/** GET /api/pages?project=default —— 页面列表（知识树用），按 path 升序保证树形稳定。 */
+/**
+ * GET /api/pages?project=default —— 页面列表（知识树用），按 path 升序保证树形稳定。
+ * project=* 时返回全部领域，每行带上所属领域，前端据此按领域分组。
+ */
 pagesRouter.get('/pages', async (req, res, next) => {
   try {
-    const projectName = asString(req.query.project) ?? 'default';
-
-    const projectId = await resolveProjectId(projectName);
-    if (!projectId) {
-      res.status(404).json({ error: { message: `project not found: ${projectName}` } });
+    const scope = await resolveProjectScope(asString(req.query.project));
+    if (!scope) {
+      res.status(404).json({ error: { message: `project not found: ${asString(req.query.project) ?? ''}` } });
       return;
     }
 
     const rows = await query<PageListRow>(
-      `SELECT id, path, type, title, updated_at
+      `SELECT id, path, type, title, updated_at, project_id
          FROM wiki_pages
-        WHERE project_id = $1
+        WHERE project_id = ANY($1::uuid[])
         ORDER BY path ASC`,
-      [projectId],
+      [scope.ids],
     );
 
     res.json(
@@ -66,6 +68,9 @@ pagesRouter.get('/pages', async (req, res, next) => {
         type: r.type,
         title: r.title,
         updatedAt: r.updated_at,
+        // 跨领域视图下必须知道这页属于哪个领域，否则点开时会去错的领域查
+        projectId: r.project_id,
+        projectName: scope.nameById.get(r.project_id) ?? null,
       })),
     );
   } catch (err) {
@@ -79,18 +84,15 @@ pagesRouter.get('/pages', async (req, res, next) => {
  */
 pagesRouter.get('/pages/content', async (req, res, next) => {
   try {
-    const projectName = asString(req.query.project) ?? 'default';
     const wikiPath = asString(req.query.path);
     if (!wikiPath) {
       res.status(400).json({ error: { message: 'path is required' } });
       return;
     }
 
-    const projectId = await resolveProjectId(projectName);
-    if (!projectId) {
-      res.status(404).json({ error: { message: `project not found: ${projectName}` } });
-      return;
-    }
+    // 单页必须落到具体领域：不同领域的同路径页面是不同页面，跨领域视图下无法确定要哪一页
+    const projectId = await requireProjectId(asString(req.query.project), res);
+    if (!projectId) return;
 
     const page = await queryOne<WikiPageRow>(
       `SELECT id, project_id, path, type, title, frontmatter, body, checksum, source_id, updated_at
@@ -157,6 +159,7 @@ interface GraphNodeRow {
   title: string | null;
   source_id: string | null;
   source_path: string | null;
+  project_id: string;
 }
 
 interface GraphEdgeRow {
@@ -177,11 +180,13 @@ const CONTENT_TYPES: Record<string, string> = {
 };
 
 /**
- * GET /api/wiki-assets/:sourceId/:file —— 读取 wiki/assets 下的一张插图。
+ * GET /api/wiki-assets/:sourceId/:file —— 读取某张插图。
  *
- * api 与 worker 挂的是同一个 JuiceFS 卷，所以这里直接读盘即可，不需要额外的对象存储，
+ * api 与 worker 挂的是同一个卷，所以这里直接读盘即可，不需要额外的对象存储，
  * 也不用把二进制塞进 Postgres。两段路径都按白名单校验（UUID + 内容哈希文件名），
  * 顺带杜绝穿越与目录枚举。
+ * 插图落在所属领域的目录下，而 URL 只有 sourceId，所以先反查 project_id 再拼路径 ——
+ * 前端因此不需要知道领域分区规则。
  */
 pagesRouter.get('/wiki-assets/:sourceId/:file', async (req, res, next) => {
   try {
@@ -192,7 +197,18 @@ pagesRouter.get('/wiki-assets/:sourceId/:file', async (req, res, next) => {
       return;
     }
 
-    const abs = resolveWithinRoot(getConfig().storage.wikiRoot, `${ASSET_DIR}/${sourceId}/${file}`);
+    const owner = await queryOne<{ project_id: string }>('SELECT project_id FROM sources WHERE id = $1', [
+      sourceId,
+    ]);
+    if (!owner) {
+      res.status(404).json({ error: { message: 'asset not found' } });
+      return;
+    }
+
+    const abs = resolveWithinRoot(
+      projectWikiRoot(owner.project_id),
+      `${ASSET_DIR}/${sourceId}/${file}`,
+    );
     const data = await readFile(abs).catch(() => null);
     if (!data) {
       res.status(404).json({ error: { message: 'asset not found' } });
@@ -211,30 +227,29 @@ pagesRouter.get('/wiki-assets/:sourceId/:file', async (req, res, next) => {
 /**
  * GET /api/graph?project=default —— 全图（节点 + 边）。
  * community 取自 wiki_communities（Louvain 产物，由 CronJob 生成）；表为空时为 null。
+ * project=* 时返回全部领域：节点带所属领域，前端据此做「领域 → 来源」两级分簇。
  */
 pagesRouter.get('/graph', async (req, res, next) => {
   try {
-    const projectName = asString(req.query.project) ?? 'default';
-
-    const projectId = await resolveProjectId(projectName);
-    if (!projectId) {
-      res.status(404).json({ error: { message: `project not found: ${projectName}` } });
+    const scope = await resolveProjectScope(asString(req.query.project));
+    if (!scope) {
+      res.status(404).json({ error: { message: `project not found: ${asString(req.query.project) ?? ''}` } });
       return;
     }
 
     const nodes = await query<GraphNodeRow>(
-      `SELECT p.id, p.path, p.type, p.title, p.source_id, s.path AS source_path
+      `SELECT p.id, p.path, p.type, p.title, p.source_id, p.project_id, s.path AS source_path
          FROM wiki_pages p
          LEFT JOIN sources s ON s.id = p.source_id
-        WHERE p.project_id = $1
+        WHERE p.project_id = ANY($1::uuid[])
         ORDER BY p.path ASC
         LIMIT $2`,
-      [projectId, GRAPH_NODE_LIMIT],
+      [scope.ids, GRAPH_NODE_LIMIT],
     );
 
     const communities = await query<{ page_id: string; community_id: number }>(
-      'SELECT page_id, community_id FROM wiki_communities WHERE project_id = $1',
-      [projectId],
+      'SELECT page_id, community_id FROM wiki_communities WHERE project_id = ANY($1::uuid[])',
+      [scope.ids],
     );
     const communityByPage = new Map(communities.map((c) => [c.page_id, c.community_id]));
 
@@ -242,9 +257,9 @@ pagesRouter.get('/graph', async (req, res, next) => {
       `SELECT l.from_page, l.to_page
          FROM wiki_links l
          JOIN wiki_pages p ON p.id = l.from_page
-        WHERE p.project_id = $1
+        WHERE p.project_id = ANY($1::uuid[])
         LIMIT $2`,
-      [projectId, GRAPH_EDGE_LIMIT],
+      [scope.ids, GRAPH_EDGE_LIMIT],
     );
 
     // 截断后可能落到节点集合之外，先过滤掉，避免前端出现孤立端点
@@ -262,6 +277,9 @@ pagesRouter.get('/graph', async (req, res, next) => {
         // 天然形成「知识主题簇」。
         sourceId: n.source_id,
         sourcePath: n.source_path,
+        // 领域：跨领域视图下作为一级分簇，比来源簇大一层
+        projectId: n.project_id,
+        projectName: scope.nameById.get(n.project_id) ?? null,
       })),
       edges: edges
         .filter((e) => visible.has(e.from_page) && visible.has(e.to_page))

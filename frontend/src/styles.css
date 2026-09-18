@@ -1087,6 +1087,180 @@ a.link-button:hover {
   border-radius: 50%;
 }
 
+/* ---------------------------- 领域（分级） ---------------------------- */
+
+/* 领域框是「一级」：比来源框更大一圈、线更疏、底色更淡，形成大圈套小圈的层次 */
+.graph-domain {
+  fill: rgba(37, 99, 235, 0.025);
+  stroke: #9aa8bb;
+  stroke-width: 1.4;
+  stroke-dasharray: 12 8;
+  stroke-linejoin: round;
+  transition: opacity 0.15s ease;
+}
+
+.graph-domain.is-active {
+  fill: rgba(37, 99, 235, 0.06);
+  stroke: #6b8cae;
+}
+
+.graph-domain.is-dim {
+  opacity: 0.2;
+}
+
+.graph-domain-label {
+  font-size: 17px;
+  font-weight: 700;
+  fill: var(--accent);
+  letter-spacing: 0.8px;
+  transition: opacity 0.15s ease;
+}
+
+.graph-domain-label.is-active {
+  fill: var(--accent);
+}
+
+.graph-domain-label.is-dim {
+  opacity: 0.2;
+}
+
+/* 领域徽标：与类型徽标同形，但用中性色，避免和类型混淆 */
+.domain-badge {
+  background: var(--border);
+  color: var(--muted);
+}
+
+/* 知识树里的领域分组标题 */
+.tree-domain {
+  margin-bottom: 18px;
+}
+
+.tree-domain-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+/* 左栏图谱清单里的领域分组 */
+.sub-domain {
+  margin-bottom: 16px;
+}
+
+.citation-domain {
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--border);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+/* ------------------------------- 弹窗 -------------------------------- */
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(15, 23, 42, 0.45);
+}
+
+.modal {
+  width: min(720px, 100%);
+  max-height: 100%;
+  overflow: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.25);
+}
+
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.modal-head h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.modal-close {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+}
+
+.modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.modal-spacer {
+  flex: 1;
+}
+
+/* .field 的基础样式在「导入」一节已定义，这里只补弹窗里的标题与提示文字 */
+.field-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.field-hint {
+  font-size: 12px;
+}
+
+/* 弹窗里的删除按钮与任务列表里的同色，都是不可逆操作 */
+.modal-actions button.danger {
+  border-color: #f0b4b4;
+  background: #fef2f2;
+  color: var(--danger);
+}
+
+.modal-actions button.danger:hover:not(:disabled) {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+/* .field 整体是 muted 的说明文字色，输入框要显式改回正文色（input/textarea 默认 color: inherit） */
+.modal .field input,
+.modal .field textarea {
+  width: 100%;
+  color: var(--text);
+}
+
+.modal .field textarea {
+  resize: vertical;
+  font-family: inherit;
+}
+
 @media (max-width: 1200px) {
   .layout {
     grid-template-columns: 280px minmax(0, 1fr) 320px;

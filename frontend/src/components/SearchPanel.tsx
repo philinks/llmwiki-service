@@ -1,9 +1,10 @@
 import { useState, type FormEvent } from 'react'
-import { errMessage, search, type SearchResult } from '../api'
+import { ALL_PROJECTS, errMessage, search, type SearchResult } from '../api'
 
 interface SearchPanelProps {
   project: string
-  onOpen: (path: string) => void
+  // 命中项带着所属领域，跨领域检索时要把它一起回传才能跳对领域
+  onOpen: (path: string, projectName?: string | null) => void
 }
 
 export default function SearchPanel({ project, onOpen }: SearchPanelProps) {
@@ -51,7 +52,7 @@ export default function SearchPanel({ project, onOpen }: SearchPanelProps) {
       {result && (
         <>
           <p className="muted">
-            命中 {result.hits.length} 个页面（项目：{project}）
+            命中 {result.hits.length} 个页面（{project === ALL_PROJECTS ? '全部领域' : `领域：${project}`}）
           </p>
           {result.hits.length === 0 ? (
             <p className="empty">没有匹配的页面。</p>
@@ -59,13 +60,18 @@ export default function SearchPanel({ project, onOpen }: SearchPanelProps) {
             <ul className="hit-list">
               {result.hits.map((hit) => (
                 <li key={hit.id}>
-                  <button type="button" className="hit" onClick={() => onOpen(hit.path)}>
+                  <button
+                    type="button"
+                    className="hit"
+                    onClick={() => onOpen(hit.path, hit.projectName)}
+                  >
                     <span className="hit-head">
                       <span className="hit-title">{hit.title || hit.path}</span>
                       <span className="score">score {hit.score.toFixed(2)}</span>
                     </span>
                     <span className="hit-path">
                       <span className="badge">{hit.type}</span>
+                      {hit.projectName && <span className="badge domain-badge">{hit.projectName}</span>}
                       {hit.path}
                     </span>
                     <span className="hit-snippet">{hit.snippet}</span>
@@ -81,9 +87,14 @@ export default function SearchPanel({ project, onOpen }: SearchPanelProps) {
               <ul className="link-list">
                 {result.related.map((item) => (
                   <li key={item.id}>
-                    <button type="button" className="link-button" onClick={() => onOpen(item.path)}>
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => onOpen(item.path, item.projectName)}
+                    >
                       {item.title || item.path}
                     </button>
+                    {item.projectName && <span className="badge domain-badge">{item.projectName}</span>}
                     <span className="muted">{item.path}</span>
                   </li>
                 ))}

@@ -2,6 +2,7 @@ import { getConfig } from '../config';
 import { query, queryOne, withTransaction } from '../db';
 import { getLlmClient } from '../llm';
 import { createLogger } from '../logger';
+import { projectRawRoot } from '../storagePaths';
 import { extractText, resolveWithinRoot } from './extract';
 import { extractImages, sanitizeImageRefs } from './images';
 import { rebuildProjectCommunities } from './community-rebuild';
@@ -76,7 +77,7 @@ export async function processJob(job: ClaimedJob): Promise<void> {
 
   // ---- 10 读原始文件（raw 只读；路径先做防穿越校验） ----
   await markProgress(job.id, 10, 'extracting source document');
-  const abs = resolveWithinRoot(cfg.storage.rawRoot, source.path);
+  const abs = resolveWithinRoot(projectRawRoot(source.project_id), source.path);
   // 空文本由 extractText 直接抛错（带具体原因，如「疑似扫描件」），这里不再重复兜底。
   // 扫描件的 OCR 一页要几秒，几十页会在这里停留几分钟，因此把逐页进度写进 job.message，
   // 否则界面会一直停在 10% 看不出是在干活还是卡死。
@@ -97,7 +98,7 @@ export async function processJob(job: ClaimedJob): Promise<void> {
     for (const image of extracted.images) {
       const id = candidates.length + 1;
       refById.set(id, {
-        ref: await writeWikiAsset(source.id, image.name, image.data),
+        ref: await writeWikiAsset(source.project_id, source.id, image.name, image.data),
         page: image.page,
       });
       candidates.push({ id, page: image.page, width: image.width, height: image.height });
@@ -110,7 +111,7 @@ export async function processJob(job: ClaimedJob): Promise<void> {
 
   // ---- 25 第 1 步 CoT：分析（只出 JSON） ----
   await markProgress(job.id, 25, 'step 1/2: analyzing document');
-  const guidance = await ensureGuidance();
+  const guidance = await ensureGuidance(source.project_id);
   const analysisRaw = await llm.chat(buildAnalyzePrompt(text, { ...guidance, images: candidates }), {
     model: cfg.llm.ingestModel,
   });
@@ -212,7 +213,7 @@ export async function processJob(job: ClaimedJob): Promise<void> {
   //     不污染真相层；反之先提交 DB 再落盘失败，就会出现「DB 有页、PV 无文件」，
   //     图谱/检索与 Obsidian 看到的 wiki 立刻不一致。故取「文件 → DB」。
   for (const page of pages) {
-    await writeWikiFile(page.path, page.content);
+    await writeWikiFile(source.project_id, page.path, page.content);
   }
 
   await withTransaction(async (client) => {
@@ -249,6 +250,7 @@ export async function processJob(job: ClaimedJob): Promise<void> {
     source.sha256,
   ]);
   await appendLog(
+    source.project_id,
     `ingest ${source.path} → ${pages.length} 页` +
       `${inserted.length > 0 ? `、${inserted.length} 张插图` : ''}` +
       `（doc_type=${docType}${parsed.truncated ? '，LLM 输出被截断' : ''}）`,

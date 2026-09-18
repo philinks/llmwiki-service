@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { createLogger } from '../../logger';
 import { getLlmClient, type ChatMessage } from '../../llm';
 import { search, type SearchHit } from '../../search';
-import { resolveProjectId } from './health';
+import { resolveProjectScope } from './health';
 
 /**
  * 问答：SSE 流式透传（设计文档 §3.2 查询流 / §4.3）。
@@ -21,15 +21,24 @@ const SYSTEM_PROMPT = [
   '你是 LLM Wiki 的问答助手。',
   '只依据用户消息中给出的 wiki 片段回答，不使用片段之外的知识，也不要编造内容。',
   '在正文中用 [[path]] 标注引用来源（path 为片段对应的 wiki 页面相对路径）。',
+  '片段可能来自不同知识领域，回答涉及多个领域时请指明各自来自哪个领域；',
+  '若不同领域的片段存在矛盾，要分别说明而不是合并成一句。',
   '如果片段无法支撑答案，请明确说明「根据现有 wiki 片段无法回答」，并指出还缺哪些信息。',
 ].join('\n');
 
-/** 组装 prompt：把检索片段作为唯一事实来源。 */
-function buildMessages(question: string, hits: SearchHit[]): ChatMessage[] {
+/** 组装 prompt：把检索片段作为唯一事实来源，并标注每个片段所属领域。 */
+function buildMessages(
+  question: string,
+  hits: SearchHit[],
+  nameOf: (projectId: string) => string | null,
+): ChatMessage[] {
   const context =
     hits.length > 0
       ? hits
-          .map((h) => `[[${h.path}]] (type=${h.type ?? 'unknown'}, title=${h.title ?? h.path})\n${h.snippet}`)
+          .map((h) => {
+            const domain = nameOf(h.projectId);
+            return `[[${h.path}]] (${domain ? `领域=${domain}, ` : ''}type=${h.type ?? 'unknown'}, title=${h.title ?? h.path})\n${h.snippet}`;
+          })
           .join('\n\n')
       : '（本次未检索到任何相关 wiki 片段）';
 
@@ -44,7 +53,7 @@ chatRouter.post('/chat', async (req, res, next) => {
   const body = (req.body ?? {}) as Record<string, unknown>;
   const question = typeof body.question === 'string' ? body.question.trim() : '';
   const projectName =
-    typeof body.project === 'string' && body.project.trim() !== '' ? body.project.trim() : 'default';
+    typeof body.project === 'string' && body.project.trim() !== '' ? body.project.trim() : null;
 
   if (question === '') {
     res.status(400).json({ error: { message: 'question is required' } });
@@ -52,14 +61,15 @@ chatRouter.post('/chat', async (req, res, next) => {
   }
 
   try {
-    const projectId = await resolveProjectId(projectName);
-    if (!projectId) {
-      res.status(404).json({ error: { message: `project not found: ${projectName}` } });
+    const scope = await resolveProjectScope(projectName);
+    if (!scope) {
+      res.status(404).json({ error: { message: `project not found: ${projectName ?? ''}` } });
       return;
     }
+    const nameOf = (projectId: string): string | null => scope.nameById.get(projectId) ?? null;
 
     // 先检索（search 内部含中文 2-gram 分词）：此阶段失败仍可返回普通 JSON 5xx，故放在建流之前
-    const { hits } = await search(projectId, question, CITATION_LIMIT);
+    const { hits } = await search(scope.ids, question, CITATION_LIMIT);
 
     res.status(200);
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -73,7 +83,15 @@ chatRouter.post('/chat', async (req, res, next) => {
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
-    send({ type: 'citations', items: hits.map((h) => ({ id: h.id, path: h.path, title: h.title })) });
+    send({
+      type: 'citations',
+      items: hits.map((h) => ({
+        id: h.id,
+        path: h.path,
+        title: h.title,
+        projectName: nameOf(h.projectId),
+      })),
+    });
 
     // 客户端断开 → 中止上游 LLM 流，避免推理资源空跑
     const controller = new AbortController();
@@ -84,7 +102,9 @@ chatRouter.post('/chat', async (req, res, next) => {
     });
 
     try {
-      const stream = getLlmClient().chatStream(buildMessages(question, hits), { signal: controller.signal });
+      const stream = getLlmClient().chatStream(buildMessages(question, hits, nameOf), {
+        signal: controller.signal,
+      });
       for await (const chunk of stream) {
         if (aborted) break;
         // 推理模型的思考过程单独成一类事件：思考期实测可达数十秒且不产出正文，
@@ -95,7 +115,7 @@ chatRouter.post('/chat', async (req, res, next) => {
       if (!aborted) send({ type: 'done' });
     } catch (err) {
       if (!aborted) {
-        log.error('chat stream failed', { project: projectName, err: String(err) });
+        log.error('chat stream failed', { project: projectName ?? '*', err: String(err) });
         send({ type: 'error', message: err instanceof Error ? err.message : String(err) });
       }
     } finally {
