@@ -1,15 +1,22 @@
 import { createHash } from 'node:crypto';
 import { mkdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
-import { basename, dirname, extname, isAbsolute, normalize } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, normalize } from 'node:path';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
+import { ARTICLE_ASSETS_MANIFEST, articleAssetsDir } from '../../articleAssets';
 import { query, queryOne, withTransaction } from '../../db';
 import { createLogger } from '../../logger';
 import { projectRawRoot, projectWikiRoot } from '../../storagePaths';
 import { rebuildProjectCommunities } from '../../worker/community-rebuild';
 import { detectDocType, resolveWithinRoot } from '../../worker/extract';
 import { ASSET_DIR } from '../../worker/wikiStore';
-import { ArticleFetchError, articlePath, fetchArticle, type FetchedArticle } from '../fetchArticle';
+import {
+  ArticleFetchError,
+  articlePath,
+  fetchArticle,
+  type FetchedArticle,
+  type FetchedImage,
+} from '../fetchArticle';
 import { requireProjectId } from './health';
 
 /** 来源上传 + ingest job 队列相关路由（设计文档 §3.2 ingest 流）。 */
@@ -112,12 +119,31 @@ async function persistSource(opts: {
   docType: string;
   content: Buffer;
   originUrl?: string | null;
+  /** 正文内嵌的插图（URL 导入的网页文章），与正文一起作为原始材料落盘。 */
+  images?: FetchedImage[];
 }): Promise<QueuedSource> {
   // 1) 原始来源落盘（raw/sources 只读参与 ingest，永不改写）
   //    按领域 id 分目录：两个领域下同名文件是合法且常见的，平铺会互相覆盖
   const absPath = resolveWithinRoot(projectRawRoot(opts.projectId), opts.relPath);
   await mkdir(dirname(absPath), { recursive: true });
   await writeFile(absPath, opts.content);
+
+  // 1b) 插图旁挂在正文同级目录（见 articleAssets.ts）。先清空再写：
+  //     同一篇文章重新导入时旧图已被新内容取代，留着会成为没人引用的垃圾。
+  //     清单最后写 —— worker 读不到清单只会当作「这篇文章没有插图」，不会读到半截目录。
+  if (opts.images && opts.images.length > 0) {
+    const dir = articleAssetsDir(absPath);
+    await rm(dir, { recursive: true, force: true });
+    await mkdir(dir, { recursive: true });
+    for (const image of opts.images) {
+      await writeFile(join(dir, image.file), image.data);
+    }
+    await writeFile(
+      join(dir, ARTICLE_ASSETS_MANIFEST),
+      JSON.stringify(opts.images.map(({ file, near }) => ({ file, near }))),
+      'utf8',
+    );
+  }
 
   // 2) 元数据 upsert：同 project 同 path 视为同一来源，sha256 供增量判断。
   //    origin_url 用 COALESCE：文件上传不传该字段时保留已有值（URL 导入过的来源再被覆盖上传也不会丢链接）。
@@ -268,6 +294,7 @@ ingestRouter.post('/sources/url', async (req: Request, res: Response, next: Next
       docType: 'md',
       content: Buffer.from(article.markdown, 'utf8'),
       originUrl: article.url,
+      images: article.images,
     });
 
     log.info('source imported from url', {
@@ -275,6 +302,7 @@ ingestRouter.post('/sources/url', async (req: Request, res: Response, next: Next
       jobId: created.jobId,
       path: relPath,
       url: article.url,
+      images: article.images.length,
     });
     res.status(201).json({ ...created, title: article.title, url: article.url });
   } catch (err) {
@@ -528,6 +556,15 @@ ingestRouter.delete('/jobs/:id', async (req, res, next) => {
     for (const target of targets) {
       if (await removeQuietly(target)) deletedFiles += 1;
     }
+
+    // URL 导入的文章插图旁挂在正文旁（<正文>.assets/），正文删了它就没有意义，整目录清掉。
+    // 上传的 PDF/Office 走文件内嵌图，没有这个目录，force 让它成为无副作用的空操作。
+    await rm(articleAssetsDir(resolveWithinRoot(projectRawRoot(job.project_id), job.path)), {
+      recursive: true,
+      force: true,
+    }).catch((err: unknown) => {
+      log.warn('delete article assets dir failed', { path: job.path, err: String(err) });
+    });
 
     // 该来源的插图整目录删掉：assets 按来源 id 分目录，所以这里不会误伤别的来源的图
     const assetsDir = resolveWithinRoot(

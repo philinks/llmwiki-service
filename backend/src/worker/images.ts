@@ -6,6 +6,12 @@ import { posix, join } from 'node:path';
 import { promisify } from 'node:util';
 import { unzipSync } from 'fflate';
 import { imageSize } from 'image-size';
+import {
+  ARTICLE_ASSETS_MANIFEST,
+  articleAssetsDir,
+  parseArticleImageManifest,
+  type ArticleImageRef,
+} from '../articleAssets';
 import { createLogger } from '../logger';
 import type { DocType } from './extract';
 import { slideMediaFiles } from './office';
@@ -72,6 +78,8 @@ export interface DocImage {
   height: number;
   bytes: number;
   data: Buffer;
+  /** 紧邻的原文文字：只有网页文章这类「没有页码」的来源才有（见 articleAssets.ts）。 */
+  hint?: string;
 }
 
 interface Candidate {
@@ -81,6 +89,7 @@ interface Candidate {
   bytes: number;
   data: Buffer;
   ext: string;
+  hint?: string;
 }
 
 /** 读图片尺寸；读不出（文件截断/格式不在支持列表）返回 null，由调用方丢弃。 */
@@ -200,6 +209,7 @@ function selectImages(candidates: Candidate[], hasTextLayer: boolean, preDropped
       height: candidate.height,
       bytes: candidate.bytes,
       data: candidate.data,
+      hint: candidate.hint,
     });
   }
   if (withinBudget.length < kept.length) {
@@ -402,6 +412,60 @@ async function extractOfficeImages(absPath: string, docType: DocType): Promise<{
   return { images: selected.images, warnings: [...warnings, ...selected.warnings] };
 }
 
+/**
+ * 网页文章（docType=md）：插图不在文件内部，而是导入时抓下来的旁挂目录
+ * `<正文去掉扩展名>.assets/`（见 articleAssets.ts）。没有页码，所以清单里的 near
+ * （该图紧邻的前一段原文）是 LLM 判断用途与归属的唯一依据，一路带到候选清单里。
+ */
+async function extractArticleImages(absPath: string): Promise<{
+  images: DocImage[];
+  warnings: string[];
+}> {
+  const dir = articleAssetsDir(absPath);
+  const raw = await readFile(join(dir, ARTICLE_ASSETS_MANIFEST), 'utf8').catch(() => null);
+  // 上传的 .md 没有旁挂目录，URL 导入的网页文章也可能一张图都没抓到：都属正常
+  if (!raw) return { images: [], warnings: [] };
+
+  let refs: ArticleImageRef[];
+  try {
+    refs = parseArticleImageManifest(JSON.parse(raw));
+  } catch (err) {
+    log.warn('article image manifest is not valid json; skipping images', { dir, err: String(err) });
+    return { images: [], warnings: ['插图清单无法解析，已跳过本文的插图'] };
+  }
+
+  const candidates: Candidate[] = [];
+  let unreadable = 0;
+  for (const ref of refs) {
+    const data = await readFile(join(dir, ref.file)).catch(() => null);
+    if (!data || data.byteLength > MAX_IMAGE_BYTES) {
+      unreadable += 1;
+      continue;
+    }
+    const dim = dimensionsOf(data);
+    if (!dim) {
+      unreadable += 1;
+      continue;
+    }
+    candidates.push({
+      // 网页没有页码，统一记 0；定位交给 hint
+      page: 0,
+      width: dim.width,
+      height: dim.height,
+      bytes: data.byteLength,
+      data,
+      ext: posix.extname(ref.file).toLowerCase(),
+      hint: ref.near,
+    });
+  }
+
+  const selected = selectImages(candidates, true);
+  if (unreadable > 0) {
+    selected.warnings.unshift(`跳过 ${unreadable} 张读不出来的插图（文件缺失或格式不受支持）`);
+  }
+  return selected;
+}
+
 /** docx：只认正文 rels 引用的图，页眉/页脚里的 logo 因此不会被当成插图。 */
 function docxMediaFiles(files: Record<string, Uint8Array>): Map<number, string[]> {
   const rels = files['word/_rels/document.xml.rels'];
@@ -449,8 +513,10 @@ export async function extractImages(
     case 'pptx':
     case 'docx':
       return extractOfficeImages(absPath, docType);
+    case 'md':
+      return extractArticleImages(absPath);
     // 图片型来源本身就是一张图（已在 OCR 里处理过），没有「内嵌插图」可抽；
-    // 纯文本与不支持的格式同样没有。
+    // 其余纯文本与不支持的格式同样没有。
     default:
       return { images: [], warnings: [] };
   }

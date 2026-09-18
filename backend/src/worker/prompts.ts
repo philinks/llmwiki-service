@@ -29,10 +29,15 @@ export interface SuggestedPage {
 export interface CandidateImage {
   /** 清单编号，后续 LLM 用它指代这张图。 */
   id: number;
-  /** 所在页码；docx 无页概念时为 0。 */
+  /** 所在页码；docx 无页概念、网页文章没有页码时为 0。 */
   page: number;
   width: number;
   height: number;
+  /**
+   * 紧邻图片的原文文字。只有「没有页码」的来源（网页文章）才有，
+   * 此时它是 LLM 判断这张图讲什么、该挂到哪一页的唯一线索。
+   */
+  hint?: string;
 }
 
 /** LLM 对一张候选图的归属判断。 */
@@ -53,11 +58,14 @@ export interface Analysis {
   images: AnalysisImage[];
 }
 
-/** 候选插图清单：图片内容不可见，因此页码与同页文字是 LLM 唯一的判断依据。 */
+/** 候选插图清单：图片内容不可见，因此页码（或紧邻文字）是 LLM 唯一的判断依据。 */
 function candidateImageLines(images: CandidateImage[]): string {
   if (images.length === 0) return '（本文档没有抽取到候选插图）';
   return images
-    .map((img) => `id=${img.id} page=${img.page} ${img.width}x${img.height}`)
+    .map((img) => {
+      const base = `id=${img.id} page=${img.page} ${img.width}x${img.height}`;
+      return img.hint ? `${base} near="${img.hint}"` : base;
+    })
     .join('\n');
 }
 
@@ -105,15 +113,18 @@ export function buildAnalyzePrompt(
     '',
     '【候选插图】',
     '这些图是从文档里抽出的、已过滤掉图标与水印的候选插图。你无法查看图片内容，'
-      + '只能用「它所在的页码」和你从该页文字读到的信息来判断它的用途。',
+      + '只能用「它所在的页码」和你从该页文字读到的信息来判断它的用途。'
+      + '页码为 0 表示来源没有页码（如网页文章），此时看 near= 里的文字——'
+      + '那是该图紧邻的前一段原文，用它判断这张图讲的是什么、该挂到哪一页。',
     candidateImageLines(opts.images),
     '',
     '对候选插图逐一判断：',
     '5. 只保留确实承载信息的图（结构图、示意图、曲线、参数表截图等）；判断不出用途、'
       + '或与任何一页都无关的，不要输出。',
     '6. for_page 必须是上面 suggested_pages 里出现过的 path（这张图应挂到哪一页）。',
-    '7. caption 用中文，写成「该页主题 + 原文第 N 页」这类中性描述，例如'
-      + '「光模块接口速率一览（原文第 12 页）」。不要描述你在图里看到的东西——你看不到图，'
+    '7. caption 用中文，写成「该页主题 + 位置」这类中性描述：有页码时写成'
+      + '「光模块接口速率一览（原文第 12 页）」，页码为 0 时写成「光模块接口速率一览（原文配图）」，'
+      + '不要编造页码。不要描述你在图里看到的东西——你看不到图，'
       + '臆造图里细节会让读者误以为图注来自图片本身。',
     '8. 没有候选插图时输出 "images": []。',
     '',
@@ -140,10 +151,11 @@ export interface PlacedImage {
 function placedImageLines(images: PlacedImage[]): string {
   if (images.length === 0) return '（本来源没有可插入的插图，正文不要出现任何图片引用）';
   return images
-    .map(
-      (img) =>
-        `- 页面 ${img.pagePath}：在相关小节下插入 ![${img.caption}](${img.ref})（该图来自原文第 ${img.page} 页）`,
-    )
+    .map((img) => {
+      // 页码为 0 的来源（网页文章）没有页概念，不能对它说「来自第 0 页」
+      const source = img.page > 0 ? `原文第 ${img.page} 页` : '原文配图';
+      return `- 页面 ${img.pagePath}：在相关小节下插入 ![${img.caption}](${img.ref})（该图来自${source}）`;
+    })
     .join('\n');
 }
 

@@ -101,7 +101,7 @@ export async function processJob(job: ClaimedJob): Promise<void> {
         ref: await writeWikiAsset(source.project_id, source.id, image.name, image.data),
         page: image.page,
       });
-      candidates.push({ id, page: image.page, width: image.width, height: image.height });
+      candidates.push({ id, page: image.page, width: image.width, height: image.height, hint: image.hint });
     }
     jobLog.info('images extracted', { count: extracted.images.length });
   } catch (err) {

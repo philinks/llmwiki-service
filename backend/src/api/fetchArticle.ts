@@ -1,9 +1,12 @@
+import { createHash } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { Readability } from '@mozilla/readability';
 import iconv from 'iconv-lite';
+import { imageSize } from 'image-size';
 import { JSDOM } from 'jsdom';
 import TurndownService from 'turndown';
+import { MAX_NEAR_CHARS, type ArticleImageRef } from '../articleAssets';
 import { createLogger } from '../logger';
 
 /**
@@ -25,6 +28,16 @@ const MIN_TEXT_CHARS = 200;
 
 /** 公众号文章域名：正文结构与普通站点不同，走定点提取（见 extractWechat）。 */
 const WECHAT_HOST = 'mp.weixin.qq.com';
+
+/**
+ * 插图下载上限。刻意比 worker 侧的落库预算（20 张 / 20MB）宽松：
+ * 「哪张图值得留」由 worker 的统一筛选逻辑判断，这里只防止一次导入拖回太多字节。
+ */
+const MAX_ARTICLE_IMAGES = 30;
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_IMAGE_TOTAL_BYTES = 24 * 1024 * 1024;
+/** 单张图的下载超时：图床通常很快，慢图直接放弃，不拖住整篇导入。 */
+const IMAGE_TIMEOUT_MS = 15_000;
 
 /** 伪装成桌面浏览器：部分站点对 Node 默认 UA 直接 403。 */
 const USER_AGENT =
@@ -51,6 +64,13 @@ export interface FetchedArticle {
   /** 组合好的 Markdown（含标题与来源行），直接落盘即是一份可 ingest 的原始材料。 */
   markdown: string;
   chars: number;
+  /** 正文内嵌的插图（已下载），由调用方旁挂在正文文件旁（见 articleAssets.ts）。 */
+  images: FetchedImage[];
+}
+
+/** 已下载的正文插图：清单条目 + 图片字节。 */
+export interface FetchedImage extends ArticleImageRef {
+  data: Buffer;
 }
 
 /** 判断 IP 是否属于内网/环回/链路本地等不可信网段（SSRF 防护）。 */
@@ -264,19 +284,158 @@ function stripIndentArtifacts(markdown: string): string {
 }
 
 /**
+ * 公众号正文里的插图地址：真地址写在 `data-src`（懒加载），`src` 常为空或占位图，
+ * 因此两个属性都看，优先 data-src。
+ */
+interface WechatImage {
+  url: string;
+  /** 该图紧邻的前一段正文（用于替代页码给 LLM 定位）。 */
+  near: string;
+}
+
+/**
+ * 按文档顺序遍历正文，收集「图片 + 它前面那一段文字」。
+ * 图片在正文里的位置是判断它归属哪一节的最好线索，而网页没有页码可用，
+ * 所以这里顺手把上一段文字记下来。
+ */
+function collectWechatImages(root: Element): WechatImage[] {
+  const images: WechatImage[] = [];
+  let pending: string[] = [];
+
+  const walk = (node: Node): void => {
+    if (node.nodeType === 3) {
+      const text = (node.nodeValue ?? '').replace(/\s+/g, ' ').trim();
+      if (text) pending.push(text);
+      return;
+    }
+    if (node.nodeType !== 1) return;
+
+    const el = node as Element;
+    if (el.tagName === 'IMG') {
+      const src = (el.getAttribute('data-src') ?? el.getAttribute('src') ?? '').trim();
+      if (src) images.push({ url: src, near: pending.join(' ').slice(-MAX_NEAR_CHARS) });
+      pending = [];
+      return;
+    }
+    if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') return;
+    for (const child of Array.from(el.childNodes)) walk(child);
+  };
+
+  walk(root);
+  return images;
+}
+
+/**
+ * 扩展名取「图片字节本身」判出的格式，而不是 URL 里的 wx_fmt 参数：
+ * 前端按扩展名回 Content-Type，标错会让图显示不出来（微信图床偶尔名实不符）。
+ */
+function imageExtension(data: Buffer): string | null {
+  try {
+    switch (imageSize(data).type?.toLowerCase()) {
+      case 'jpg':
+      case 'jpeg':
+        return '.jpg';
+      case 'png':
+        return '.png';
+      case 'webp':
+        return '.webp';
+      case 'gif':
+        return '.gif';
+      default:
+        return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 取一张图。不跟随重定向：图床的图都是直出，而「302 到内网」正是 SSRF 的经典绕法，
+ * 这里直接放弃比逐跳校验简单且安全。
+ */
+async function fetchImage(url: URL, referer: string): Promise<Buffer> {
+  const res = await fetch(url, {
+    redirect: 'manual',
+    signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS),
+    // 微信图床校验 Referer，不带会被 403；顺带声明只收图片
+    headers: { 'user-agent': USER_AGENT, referer, accept: 'image/*' },
+  });
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined);
+    return Buffer.alloc(0);
+  }
+  return readCapped(res, MAX_IMAGE_BYTES).catch(() => Buffer.alloc(0));
+}
+
+/**
+ * 下载正文插图。任何一张图失败都只跳过它自己——图是增强，正文才是主体，
+ * 不该因为某个图床抽风就让整篇导入失败。
+ */
+async function downloadImages(
+  images: WechatImage[],
+  referer: string,
+): Promise<FetchedImage[]> {
+  const out: FetchedImage[] = [];
+  const seen = new Set<string>();
+  let totalBytes = 0;
+
+  for (const image of images) {
+    if (out.length >= MAX_ARTICLE_IMAGES || totalBytes >= MAX_IMAGE_TOTAL_BYTES) break;
+
+    let url: URL;
+    try {
+      // 与正文同样过一遍公网校验：图片地址来自被抓的页面，属于不可信输入
+      url = await assertPublicTarget(new URL(image.url, referer).toString());
+    } catch {
+      continue;
+    }
+
+    const data = await fetchImage(url, referer);
+    if (data.byteLength === 0) continue;
+    const ext = imageExtension(data);
+    if (!ext) continue;
+
+    // 同一张图在正文里出现多次（封面复用、分割线）只留一份
+    const hash = createHash('sha256').update(data).digest('hex');
+    if (seen.has(hash)) continue;
+    seen.add(hash);
+
+    totalBytes += data.byteLength;
+    out.push({
+      file: `${hash.slice(0, 12)}${ext}`,
+      near: image.near,
+      data,
+    });
+  }
+
+  return out;
+}
+
+/**
  * 公众号正文在 `#js_content` 里，而该节点默认是 `visibility: hidden`（页面脚本随后再把它改成可见）。
  * Readability 会剔除不可见节点，于是只剩公众号/作者那一栏（实测 6729 字符的正文只抽出 13 字符），
  * 所以 mp.weixin.qq.com 走定点提取，其余站点仍用 Readability。
  */
-function extractWechat(doc: Document, url: string): { title: string; markdown: string } | null {
+function extractWechat(
+  doc: Document,
+  url: string,
+): { title: string; markdown: string; images: WechatImage[] } | null {
   const content = doc.querySelector('#js_content');
   if (!content) return null;
   const title = (doc.querySelector('#activity-name')?.textContent ?? '').trim();
-  return { title, markdown: stripIndentArtifacts(createTurndown(url).turndown(content.innerHTML)) };
+  return {
+    title,
+    markdown: stripIndentArtifacts(createTurndown(url).turndown(content.innerHTML)),
+    images: collectWechatImages(content),
+  };
 }
 
 /** 用 Readability 提取正文骨架，再交给 Turndown 转 Markdown。 */
-function extractArticle(html: string, url: string): { title: string; markdown: string } {
+function extractArticle(html: string, url: string): {
+  title: string;
+  markdown: string;
+  images: WechatImage[];
+} {
   const dom = new JSDOM(html, { url });
   const doc = dom.window.document;
   try {
@@ -304,7 +463,7 @@ function extractArticle(html: string, url: string): { title: string; markdown: s
       .turndown(contentHtml)
       .replace(/\n{3,}/g, '\n\n')
       .trim();
-    return { title, markdown };
+    return { title, markdown, images: [] };
   } finally {
     dom.window.close();
   }
@@ -361,7 +520,7 @@ export async function fetchArticle(rawUrl: string): Promise<FetchedArticle> {
   const decoded = decodeHtml(html, contentType);
   const fallbackTitle = sanitizeSegment(new URL(finalUrl).pathname.split('/').filter(Boolean).pop() ?? '');
   const extracted = isPlainText
-    ? { title: fallbackTitle, markdown: decoded.trim() }
+    ? { title: fallbackTitle, markdown: decoded.trim(), images: [] as WechatImage[] }
     : extractArticle(decoded, finalUrl);
 
   if (extracted.markdown.length < MIN_TEXT_CHARS) {
@@ -374,12 +533,18 @@ export async function fetchArticle(rawUrl: string): Promise<FetchedArticle> {
   const title = extracted.title || fallbackTitle || new URL(finalUrl).hostname;
   const markdown = `# ${title}\n\n> 来源：${finalUrl}\n\n${extracted.markdown}\n`;
 
+  // 正文里的插图：下载下来随正文一起成为「原始材料」（落盘由调用方完成）。
+  // 图失败不影响正文导入，所以这里只记数量，不抛错。
+  const images = extracted.images.length > 0 ? await downloadImages(extracted.images, finalUrl) : [];
+
   log.info('article fetched', {
     url: finalUrl,
     title,
     chars: markdown.length,
     contentType,
+    images: images.length,
+    imagesTotal: extracted.images.length,
   });
 
-  return { url: finalUrl, title, markdown, chars: markdown.length };
+  return { url: finalUrl, title, markdown, chars: markdown.length, images };
 }
