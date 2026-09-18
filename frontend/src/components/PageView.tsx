@@ -1,5 +1,6 @@
 import { useMemo } from 'react'
 import type { PageContent, PageMeta } from '../api'
+import { sourceFileUrl } from '../api'
 import WikiMarkdown from './WikiMarkdown'
 
 interface PageViewProps {
@@ -79,9 +80,17 @@ export default function PageView({ page, pages, loading, error, onOpen }: PageVi
       {page.source && (
         <section className="page-block">
           <h2>来源追溯</h2>
-          <button type="button" className="link-button" onClick={() => onOpen(page.source!.path)}>
-            {page.source.path}
-          </button>
+          <p className="source-ref">{page.source.path}</p>
+          {/* 指向原始文件而不是 wiki 页：sources.path 是 raw 目录里的文件名，
+              拿去当 wiki 页路径打开只会得到 page not found */}
+          <a
+            className="link-button"
+            href={sourceFileUrl(page.source.id)}
+            target="_blank"
+            rel="noreferrer"
+          >
+            查看原文
+          </a>
         </section>
       )}
 

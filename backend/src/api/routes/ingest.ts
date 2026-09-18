@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
-import { mkdir, unlink, writeFile } from 'node:fs/promises';
-import { dirname, extname, isAbsolute, join, normalize } from 'node:path';
+import { mkdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, extname, isAbsolute, join, normalize } from 'node:path';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import { getConfig } from '../../config';
 import { query, queryOne, withTransaction } from '../../db';
 import { createLogger } from '../../logger';
 import { rebuildProjectCommunities } from '../../worker/community-rebuild';
-import { resolveWithinRoot } from '../../worker/extract';
+import { detectDocType, resolveWithinRoot } from '../../worker/extract';
+import { ASSET_DIR } from '../../worker/wikiStore';
 import { ArticleFetchError, articlePath, fetchArticle, type FetchedArticle } from '../fetchArticle';
 import { resolveProjectId } from './health';
 
@@ -64,28 +65,6 @@ function safeRelativePath(input: string): string | null {
   const rel = parts.join('/');
   // 兜底：规范化后若仍以 .. 开头说明试图穿越
   return normalize(rel).startsWith('..') ? null : rel;
-}
-
-/** 按扩展名推断 sources.doc_type。 */
-function docTypeOf(fileName: string): string {
-  switch (extname(fileName).toLowerCase()) {
-    case '.pdf':
-      return 'pdf';
-    case '.md':
-    case '.markdown':
-      return 'md';
-    case '.txt':
-      return 'txt';
-    case '.doc':
-    case '.docx':
-      return 'docx';
-    case '.xls':
-    case '.xlsx':
-    case '.csv':
-      return 'xlsx';
-    default:
-      return 'other';
-  }
 }
 
 /** job id 是 BIGSERIAL，非数字直接 400，避免把脏参数丢给 DB。 */
@@ -215,7 +194,8 @@ ingestRouter.post(
       const created = await persistSource({
         projectId,
         relPath,
-        docType: docTypeOf(relPath),
+        // 类型判断复用 worker 的 detectDocType：两处各写一份必然会在新增格式时漏改
+        docType: detectDocType(relPath),
         content: file.buffer,
       });
 
@@ -342,6 +322,71 @@ ingestRouter.get('/sources', async (req, res, next) => {
         createdAt: r.created_at,
       })),
     );
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * 浏览器能安全内联渲染的原始来源类型；其余一律按附件下载。
+ *
+ * 内联白名单必须显式列：raw 目录里放的是用户上传的文件，若把 .html/.svg 按原类型内联返回，
+ * 就等于在本站源上托管了任意脚本（存储型 XSS）。其余格式浏览器本来也只能下载。
+ */
+const INLINE_RAW_TYPES: Record<string, string> = {
+  pdf: 'application/pdf',
+  txt: 'text/plain; charset=utf-8',
+  md: 'text/plain; charset=utf-8',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+};
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * GET /api/sources/:id/file —— 取原始来源文件本身（wiki 页「来源追溯」的落点）。
+ *
+ * 追溯的目标是「原文」，不是某个 wiki 页：早前前端拿 sources.path（如 65页PPT….pdf）
+ * 去当 wiki 页路径打开，必然 404 page not found。
+ */
+ingestRouter.get('/sources/:id/file', async (req, res, next) => {
+  try {
+    const id = req.params.id ?? '';
+    if (!UUID_RE.test(id)) {
+      res.status(400).json({ error: { message: 'invalid source id' } });
+      return;
+    }
+
+    const row = await queryOne<{ path: string }>('SELECT path FROM sources WHERE id = $1', [id]);
+    if (!row) {
+      res.status(404).json({ error: { message: `source not found: ${id}` } });
+      return;
+    }
+
+    // path 来自 DB，但仍按防穿越解析一次：DB 被写入过异常路径时不该读出任意外面的文件
+    const abs = resolveWithinRoot(getConfig().storage.rawRoot, row.path);
+    const info = await stat(abs).catch(() => null);
+    if (!info?.isFile()) {
+      res.status(404).json({ error: { message: `原始文件不存在：${row.path}` } });
+      return;
+    }
+
+    const ext = extname(row.path).slice(1).toLowerCase();
+    const inlineType = INLINE_RAW_TYPES[ext];
+    // 中文文件名必须用 RFC 5987 的 filename*，否则 header 里的非 ASCII 会乱码
+    const name = encodeURIComponent(basename(row.path));
+    res.setHeader(
+      'Content-Disposition',
+      `${inlineType ? 'inline' : 'attachment'}; filename*=UTF-8''${name}`,
+    );
+    res.type(inlineType ?? 'application/octet-stream');
+    res.sendFile(abs, (err) => {
+      // 头已发出时 sendFile 的回调仍可能被调用，交给 express 默认处理
+      if (err) next(err);
+    });
   } catch (err) {
     next(err);
   }
@@ -495,6 +540,12 @@ ingestRouter.delete('/jobs/:id', async (req, res, next) => {
     for (const target of targets) {
       if (await removeQuietly(target)) deletedFiles += 1;
     }
+
+    // 该来源的插图整目录删掉：assets 按来源 id 分目录，所以这里不会误伤别的来源的图
+    const assetsDir = resolveWithinRoot(wikiRoot, `${ASSET_DIR}/${job.source_id}`);
+    await rm(assetsDir, { recursive: true, force: true }).catch((err: unknown) => {
+      log.warn('delete assets dir failed', { dir: assetsDir, err: String(err) });
+    });
 
     // 页面少了一批，旧社区划分的 size/cohesion 已经失准，重建一次让图谱立刻自洽
     // （与 ingest 收尾同样处理：社区只是展示层增强，失败不影响删除结果，交给 CronJob 兜底）

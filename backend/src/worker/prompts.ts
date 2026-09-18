@@ -25,6 +25,24 @@ export interface SuggestedPage {
   title: string;
 }
 
+/** 从文档里抽出的候选插图（只给 LLM 元数据：它看不到图片内容）。 */
+export interface CandidateImage {
+  /** 清单编号，后续 LLM 用它指代这张图。 */
+  id: number;
+  /** 所在页码；docx 无页概念时为 0。 */
+  page: number;
+  width: number;
+  height: number;
+}
+
+/** LLM 对一张候选图的归属判断。 */
+export interface AnalysisImage {
+  id: number;
+  /** 归属的 wiki 页面路径，必须来自 suggested_pages。 */
+  forPage: string;
+  caption: string;
+}
+
 export interface Analysis {
   summary: string;
   topics: string[];
@@ -32,6 +50,15 @@ export interface Analysis {
   relations: AnalysisRelation[];
   contradictions: string[];
   suggested_pages: SuggestedPage[];
+  images: AnalysisImage[];
+}
+
+/** 候选插图清单：图片内容不可见，因此页码与同页文字是 LLM 唯一的判断依据。 */
+function candidateImageLines(images: CandidateImage[]): string {
+  if (images.length === 0) return '（本文档没有抽取到候选插图）';
+  return images
+    .map((img) => `id=${img.id} page=${img.page} ${img.width}x${img.height}`)
+    .join('\n');
 }
 
 /** 注入 purpose/schema 作为「规则层」上下文，限定 LLM 的页面类型与字段写法。 */
@@ -47,7 +74,7 @@ function guidanceBlock(purpose: string, schema: string): string {
 
 export function buildAnalyzePrompt(
   docText: string,
-  opts: { purpose: string; schema: string },
+  opts: { purpose: string; schema: string; images: CandidateImage[] },
 ): ChatMessage[] {
   const system = [
     '你是「LLM Wiki」知识库编译器的分析阶段。你的任务不是写 wiki 页，而是先读懂原始文档，产出结构化分析，供下一步生成页面时复用。',
@@ -65,7 +92,8 @@ export function buildAnalyzePrompt(
     '  "entities": [{ "name": "实体名", "type": "entity" }],',
     '  "relations": [{ "from": "实体A", "to": "实体B", "kind": "关系类型（如 属于/依赖/对比）" }],',
     '  "contradictions": ["与常识或文档内部自相矛盾之处，无则空数组"],',
-    '  "suggested_pages": [{ "path": "entities/实体名.md", "type": "entity", "title": "实体名" }]',
+    '  "suggested_pages": [{ "path": "entities/实体名.md", "type": "entity", "title": "实体名" }],',
+    '  "images": [{ "id": 1, "for_page": "concepts/xxx.md", "caption": "图注" }]',
     '}',
     '',
     '要求：',
@@ -74,6 +102,20 @@ export function buildAnalyzePrompt(
       + '不得使用绝对路径，不得包含 ".."。',
     '3. path 的文件名用页面主题命名（可用中文），不要包含空格与特殊字符之外的杂项。',
     '4. 页面数量控制在 1~8 个，只对真正值得独立成页的实体/概念建页；纯细节不要建页。',
+    '',
+    '【候选插图】',
+    '这些图是从文档里抽出的、已过滤掉图标与水印的候选插图。你无法查看图片内容，'
+      + '只能用「它所在的页码」和你从该页文字读到的信息来判断它的用途。',
+    candidateImageLines(opts.images),
+    '',
+    '对候选插图逐一判断：',
+    '5. 只保留确实承载信息的图（结构图、示意图、曲线、参数表截图等）；判断不出用途、'
+      + '或与任何一页都无关的，不要输出。',
+    '6. for_page 必须是上面 suggested_pages 里出现过的 path（这张图应挂到哪一页）。',
+    '7. caption 用中文，写成「该页主题 + 原文第 N 页」这类中性描述，例如'
+      + '「光模块接口速率一览（原文第 12 页）」。不要描述你在图里看到的东西——你看不到图，'
+      + '臆造图里细节会让读者误以为图注来自图片本身。',
+    '8. 没有候选插图时输出 "images": []。',
     '',
     '=== 原始文档开始 ===',
     docText,
@@ -86,10 +128,30 @@ export function buildAnalyzePrompt(
   ];
 }
 
+/** 已落盘的插图：ref 是唯一允许在正文里使用的引用路径。 */
+export interface PlacedImage {
+  pagePath: string;
+  ref: string;
+  page: number;
+  caption: string;
+}
+
+/** 插图引用清单：告诉 LLM「哪一页要插哪张图、图注写什么、路径必须逐字照抄」。 */
+function placedImageLines(images: PlacedImage[]): string {
+  if (images.length === 0) return '（本来源没有可插入的插图，正文不要出现任何图片引用）';
+  return images
+    .map(
+      (img) =>
+        `- 页面 ${img.pagePath}：在相关小节下插入 ![${img.caption}](${img.ref})（该图来自原文第 ${img.page} 页）`,
+    )
+    .join('\n');
+}
+
 export function buildGeneratePrompt(
   docText: string,
   analysis: Analysis,
   existingPages: Array<{ path: string; title: string | null }>,
+  images: PlacedImage[] = [],
 ): ChatMessage[] {
   // 已有页面清单的作用：让 LLM 复用/链接既有页，而不是每次 ingest 都重复建同名页
   const MAX_LISTED = 300;
@@ -135,6 +197,11 @@ export function buildGeneratePrompt(
     '5. 正文里不要出现 ---END FILE--- 字样（除非它出现在 ``` 代码围栏内部）；'
       + '否则会被当成块结束标记，导致页面被截断。',
     '6. 只输出文件块，不要输出任何块外说明、问候或总结。',
+    '7. 下面列出的插图必须被插入：图片路径逐字照抄，不得改写、不得编造清单之外的图片路径；'
+      + '图片单独成行、前后各留一个空行，同一张图只插入一次。',
+    '',
+    '【本来源的插图】',
+    placedImageLines(images),
     '',
     '【原始文档】',
     docText,
@@ -204,5 +271,17 @@ export function parseAnalysisJson(text: string): Analysis {
         return path ? { path, type: String(r.type ?? 'concept'), title: String(r.title ?? '') } : null;
       })
       .filter((p): p is SuggestedPage => p !== null),
+    // 图片归属：id 必须是正整数（后面要拿它回查候选清单），for_page / caption 缺失则丢弃该条
+    images: (Array.isArray(obj.images) ? obj.images : [])
+      .map((item) => {
+        const r = record(item);
+        if (!r) return null;
+        const id = Number(r.id);
+        const forPage = typeof r.for_page === 'string' ? r.for_page.trim() : '';
+        const caption = typeof r.caption === 'string' ? r.caption.trim() : '';
+        if (!Number.isInteger(id) || id <= 0 || !forPage || !caption) return null;
+        return { id, forPage, caption };
+      })
+      .filter((item): item is AnalysisImage => item !== null),
   };
 }

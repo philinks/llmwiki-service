@@ -14,6 +14,18 @@ interface WikiMarkdownProps {
 /** 站内互链在预处理阶段用的自定义 URL 协议，用于和真实外链区分。 */
 const WIKI_SCHEME = 'wiki:'
 
+/** 后端托管插图的路径前缀（见 backend/src/api/routes/pages.ts 的 /wiki-assets 路由）。 */
+const ASSET_PREFIX = 'assets/'
+
+/**
+ * 插图引用在 wiki 页里写成相对 wiki 根的 `assets/<sourceId>/<hash>.png` —— 这样用 Obsidian
+ * 打开 wiki 目录时也能显示。但 SPA 是单页应用、页面 URL 与 .md 路径无关，浏览器解析这个
+ * 相对路径会落到错误的目录，所以渲染前统一改写成后端提供插图的绝对路径。
+ */
+function assetUrl(src: string): string {
+  return src.startsWith(ASSET_PREFIX) ? `/api/wiki-assets/${src.slice(ASSET_PREFIX.length)}` : src
+}
+
 /** 把 `[[目标]]` 解析到实际页面：支持路径写法、带/不带 .md、以及按标题匹配。 */
 function resolveLink(pages: PageMeta[], label: string): PageMeta | undefined {
   const target = label.split('#')[0].split('|')[0].trim()
@@ -91,6 +103,18 @@ export default function WikiMarkdown({ text, pages, onOpen, compact = false }: W
           <a href={link} target="_blank" rel="noreferrer">
             {children}
           </a>
+        )
+      },
+      img({ src, alt, title }) {
+        const link = typeof src === 'string' ? src : ''
+        return (
+          <img
+            className="wiki-image"
+            src={assetUrl(link)}
+            alt={alt ?? ''}
+            title={title ?? alt ?? ''}
+            loading="lazy"
+          />
         )
       },
     }),

@@ -159,9 +159,12 @@ export default function IngestPanel({ project, onChanged }: IngestPanelProps) {
     <div className="panel-stack">
       <form className="upload-form" onSubmit={submit}>
         <label className="field">
-          <span>原始文档（PDF / Markdown 等）</span>
+          <span>原始文档（PDF / docx / pptx / Markdown / 图片）</span>
           <input ref={fileInputRef} type="file" onChange={onFileChange} />
         </label>
+        <p className="muted hint">
+          PDF 有文本层时直读；扫描件与图片（png/jpg/webp/tif）走 OCR 识别，页数多时较慢。
+        </p>
         <label className="field">
           <span>目标路径（可选）</span>
           <input

@@ -1,8 +1,12 @@
+import { readFile } from 'node:fs/promises';
 import { Router } from 'express';
+import { getConfig } from '../../config';
 import { query, queryOne } from '../../db';
 import { relatedPages } from '../../graph/relevance';
 import { loadGraph } from '../../graph/store';
 import type { WikiPageRow } from '../../types';
+import { resolveWithinRoot } from '../../worker/extract';
+import { ASSET_DIR } from '../../worker/wikiStore';
 import { resolveProjectId } from './health';
 
 /** wiki 页面浏览 + 知识图谱（设计文档 §4.1.2 / §4.4）。 */
@@ -159,6 +163,50 @@ interface GraphEdgeRow {
   from_page: string;
   to_page: string;
 }
+
+/** 插图文件名：内容哈希前 12 位 + 位图扩展名（与 worker 的 DocImage.name 一致）。 */
+const ASSET_FILE_RE = /^[0-9a-f]{12}\.(png|jpg|gif|webp)$/;
+/** 来源 id 是 UUID，用来定位 assets 下的子目录。 */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+const CONTENT_TYPES: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+};
+
+/**
+ * GET /api/wiki-assets/:sourceId/:file —— 读取 wiki/assets 下的一张插图。
+ *
+ * api 与 worker 挂的是同一个 JuiceFS 卷，所以这里直接读盘即可，不需要额外的对象存储，
+ * 也不用把二进制塞进 Postgres。两段路径都按白名单校验（UUID + 内容哈希文件名），
+ * 顺带杜绝穿越与目录枚举。
+ */
+pagesRouter.get('/wiki-assets/:sourceId/:file', async (req, res, next) => {
+  try {
+    const sourceId = req.params.sourceId;
+    const file = req.params.file;
+    if (!UUID_RE.test(sourceId) || !ASSET_FILE_RE.test(file)) {
+      res.status(400).json({ error: { message: 'invalid asset path' } });
+      return;
+    }
+
+    const abs = resolveWithinRoot(getConfig().storage.wikiRoot, `${ASSET_DIR}/${sourceId}/${file}`);
+    const data = await readFile(abs).catch(() => null);
+    if (!data) {
+      res.status(404).json({ error: { message: 'asset not found' } });
+      return;
+    }
+
+    // 文件名是内容哈希，内容永不改变，可以长期强缓存
+    res.type(CONTENT_TYPES[file.split('.').pop() as string] ?? 'application/octet-stream');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.send(data);
+  } catch (err) {
+    next(err);
+  }
+});
 
 /**
  * GET /api/graph?project=default —— 全图（节点 + 边）。

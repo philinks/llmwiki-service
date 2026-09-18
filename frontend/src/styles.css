@@ -605,6 +605,22 @@ code {
   text-align: left;
 }
 
+/* 同一个类也用在 <a> 上（如「来源追溯」的查看原文），需要抵消浏览器默认的下划线 */
+a.link-button {
+  text-decoration: none;
+}
+
+a.link-button:hover {
+  text-decoration: underline;
+}
+
+/* 来源文件名可能很长（中文 + 全角符号），按文件名原样展示并允许折行 */
+.source-ref {
+  margin: 0 0 6px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
 .link-list li,
 .source-list li {
   padding: 4px 0;
@@ -686,6 +702,23 @@ code {
   gap: 4px;
   font-size: 12px;
   color: var(--muted);
+}
+
+/* 正文里的插图：从文档抽出的图尺寸不一，统一约束在栏宽内并居中，避免撑破布局 */
+.wiki-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 12px auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+/* 表单里的辅助说明（如支持哪些格式、OCR 何时会变慢） */
+.hint {
+  margin: -4px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .job {

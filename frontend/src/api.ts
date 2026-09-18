@@ -314,6 +314,15 @@ export function getPages(project: string): Promise<PageMeta[]> {
   )
 }
 
+/**
+ * 原始来源文件的直链。走浏览器直接打开/下载，不经过 request()：
+ * 响应体是文件本身（PDF 等二进制），不是 JSON，也不需要 mock 兜底。
+ * 注意「来源追溯」指向的是原文文件，不是 wiki 页——sources.path 不能拿去 getPageContent。
+ */
+export function sourceFileUrl(sourceId: string): string {
+  return `/api/sources/${encodeURIComponent(sourceId)}/file`
+}
+
 export function getPageContent(project: string, path: string): Promise<PageContent> {
   return request(
     apiUrl('/api/pages/content', { project, path }),

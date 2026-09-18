@@ -93,11 +93,11 @@ export function extractWikilinks(body: string): string[] {
   return [...out];
 }
 
-async function writeAtomic(absPath: string, content: string): Promise<void> {
+async function writeAtomic(absPath: string, content: string | Buffer): Promise<void> {
   await mkdir(dirname(absPath), { recursive: true });
   // 原子写：先写 .tmp 再 rename，避免 API/编辑器读到写了一半的文件
   const tmp = `${absPath}.tmp`;
-  await writeFile(tmp, content, 'utf8');
+  await writeFile(tmp, content);
   await rename(tmp, absPath);
 }
 
@@ -105,6 +105,21 @@ async function writeAtomic(absPath: string, content: string): Promise<void> {
 export async function writeWikiFile(relPath: string, content: string): Promise<void> {
   const abs = resolveWithinRoot(getConfig().storage.wikiRoot, relPath);
   await writeAtomic(abs, content);
+}
+
+/** 图片资产目录（相对 wikiRoot）。与页面文件分开，避免被当成 wiki 页。 */
+export const ASSET_DIR = 'assets';
+
+/**
+ * 落盘一张插图到 wiki/assets/<sourceId>/ 下，返回页面里引用它的相对路径。
+ *
+ * 按来源 id 分目录而不是平铺：删除来源时把这一个目录删掉即可，不会误伤别的来源；
+ * 文件名是内容哈希，所以重复 ingest 同一来源只会覆盖同名文件，不累积垃圾。
+ */
+export async function writeWikiAsset(sourceId: string, name: string, data: Buffer): Promise<string> {
+  const relPath = `${ASSET_DIR}/${sourceId}/${name}`;
+  await writeAtomic(resolveWithinRoot(getConfig().storage.wikiRoot, relPath), data);
+  return relPath;
 }
 
 export interface UpsertPageInput {

@@ -3,9 +3,17 @@ import { query, queryOne, withTransaction } from '../db';
 import { getLlmClient } from '../llm';
 import { createLogger } from '../logger';
 import { extractText, resolveWithinRoot } from './extract';
+import { extractImages, sanitizeImageRefs } from './images';
 import { rebuildProjectCommunities } from './community-rebuild';
 import { parseFileBlocks } from './parseFileBlocks';
-import { buildAnalyzePrompt, buildGeneratePrompt, parseAnalysisJson, type Analysis } from './prompts';
+import {
+  buildAnalyzePrompt,
+  buildGeneratePrompt,
+  parseAnalysisJson,
+  type Analysis,
+  type CandidateImage,
+  type PlacedImage,
+} from './prompts';
 import { markDone, markProgress, type ClaimedJob } from './queue';
 import {
   appendLog,
@@ -15,12 +23,13 @@ import {
   sha256Hex,
   syncLinks,
   upsertPage,
+  writeWikiAsset,
   writeWikiFile,
 } from './wikiStore';
 
 /**
  * 单个 ingest job 的两步 CoT 编排（设计文档 §4.2 管线）。
- * progress 上报点：10 读文件 → 15 增量缓存 → 25 第 1 步分析 → 40 第 2 步生成
+ * progress 上报点：5 增量缓存 → 10 读文件 → 12 抽插图 → 25 第 1 步分析 → 40 第 2 步生成
  *                → 60 parseFileBlocks → 80 落盘+写 DB → 95 收尾 → 100 done。
  *
  * 单一职责：本文件只做「一个 job 的编排」，失败一律向上抛；
@@ -38,16 +47,10 @@ export async function processJob(job: ClaimedJob): Promise<void> {
   const jobLog = log.child({ job: job.id, source: job.source.id });
   const source = job.source;
 
-  // ---- 10 读原始文件（raw 只读；路径先做防穿越校验） ----
-  await markProgress(job.id, 10, 'extracting source document');
-  const abs = resolveWithinRoot(cfg.storage.rawRoot, source.path);
-  const { text, docType, warnings } = await extractText(abs);
-  for (const w of warnings) jobLog.warn('extract warning', { warning: w });
-  if (!text.trim()) throw new Error(`抽取文本为空，无法 ingest: ${source.path}`);
-  jobLog.info('source extracted', { docType, chars: text.length });
-
-  // ---- 15 增量缓存：来源内容未变则跳过，省下两次 LLM 调用 ----
-  await markProgress(job.id, 15, 'checking incremental cache');
+  // ---- 5 增量缓存：来源内容未变则跳过，省下抽图与两次 LLM 调用 ----
+  // 刻意排在读文件之前：抽插图（pdfimages 全量导出）与扫描件 OCR 都是几十秒到几分钟的活，
+  // 缓存命中时做这些纯属浪费，还会往 PV 写入最终没人引用的图片。
+  await markProgress(job.id, 5, 'checking incremental cache');
   if (
     cfg.ingest.incrementalCache &&
     source.sha256 &&
@@ -71,10 +74,44 @@ export async function processJob(job: ClaimedJob): Promise<void> {
     jobLog.info('source content changed since last ingest; recompiling', { source: source.path });
   }
 
+  // ---- 10 读原始文件（raw 只读；路径先做防穿越校验） ----
+  await markProgress(job.id, 10, 'extracting source document');
+  const abs = resolveWithinRoot(cfg.storage.rawRoot, source.path);
+  // 空文本由 extractText 直接抛错（带具体原因，如「疑似扫描件」），这里不再重复兜底。
+  // 扫描件的 OCR 一页要几秒，几十页会在这里停留几分钟，因此把逐页进度写进 job.message，
+  // 否则界面会一直停在 10% 看不出是在干活还是卡死。
+  const { text, docType, warnings, hasTextLayer } = await extractText(abs, (done, total) =>
+    markProgress(job.id, 10, `ocr ${done}/${total} pages`),
+  );
+  for (const w of warnings) jobLog.warn('extract warning', { warning: w });
+  jobLog.info('source extracted', { docType, chars: text.length });
+
+  // ---- 12 抽插图（先落盘，后面两步 CoT 才能给出可用的引用路径） ----
+  await markProgress(job.id, 12, 'extracting images');
+  // 候选图清单的 id 就是这里的下标 +1，LLM 在分析阶段用它指代某张图
+  const candidates: CandidateImage[] = [];
+  const refById = new Map<number, { ref: string; page: number }>();
+  try {
+    const extracted = await extractImages(abs, docType, hasTextLayer);
+    for (const w of extracted.warnings) jobLog.warn('image warning', { warning: w });
+    for (const image of extracted.images) {
+      const id = candidates.length + 1;
+      refById.set(id, {
+        ref: await writeWikiAsset(source.id, image.name, image.data),
+        page: image.page,
+      });
+      candidates.push({ id, page: image.page, width: image.width, height: image.height });
+    }
+    jobLog.info('images extracted', { count: extracted.images.length });
+  } catch (err) {
+    // 图只是增强，正文才是主体：抽图失败不该让整个 ingest 失败
+    jobLog.warn('image extraction failed; continuing without images', { error: String(err) });
+  }
+
   // ---- 25 第 1 步 CoT：分析（只出 JSON） ----
   await markProgress(job.id, 25, 'step 1/2: analyzing document');
   const guidance = await ensureGuidance();
-  const analysisRaw = await llm.chat(buildAnalyzePrompt(text, guidance), {
+  const analysisRaw = await llm.chat(buildAnalyzePrompt(text, { ...guidance, images: candidates }), {
     model: cfg.llm.ingestModel,
   });
   let analysis: Analysis;
@@ -90,13 +127,37 @@ export async function processJob(job: ClaimedJob): Promise<void> {
     contradictions: analysis.contradictions.length,
   });
 
+  // 图片归属同样要校验：LLM 看不到图，可能给出不存在的编号、或把图挂到它没打算建的页面上。
+  // 引用路径一概由这里（而非 LLM）决定，LLM 只负责「哪张图属于哪一页、图注写什么」。
+  const allowedPages = new Set(analysis.suggested_pages.map((p) => p.path));
+  const placed: PlacedImage[] = [];
+  const usedIds = new Set<number>();
+  for (const item of analysis.images) {
+    const hit = refById.get(item.id);
+    if (!hit) {
+      jobLog.warn('analysis referenced unknown image id', { id: item.id });
+      continue;
+    }
+    if (!allowedPages.has(item.forPage)) {
+      jobLog.warn('analysis attached image to a page not in suggested_pages', {
+        id: item.id,
+        forPage: item.forPage,
+      });
+      continue;
+    }
+    if (usedIds.has(item.id)) continue;
+    usedIds.add(item.id);
+    placed.push({ pagePath: item.forPage, ref: hit.ref, page: hit.page, caption: item.caption });
+  }
+  jobLog.info('images placed', { candidates: candidates.length, placed: placed.length });
+
   // ---- 40 第 2 步 CoT：生成多页 Markdown（注入已有页面清单以复用/互链） ----
   await markProgress(job.id, 40, 'step 2/2: generating wiki pages');
   const existingPages = await query<{ path: string; title: string | null }>(
     `SELECT path, title FROM wiki_pages WHERE project_id = $1 ORDER BY updated_at DESC LIMIT 500`,
     [source.project_id],
   );
-  const generated = await llm.chat(buildGeneratePrompt(text, analysis, existingPages), {
+  const generated = await llm.chat(buildGeneratePrompt(text, analysis, existingPages, placed), {
     model: cfg.llm.ingestModel,
   });
 
@@ -121,12 +182,27 @@ export async function processJob(job: ClaimedJob): Promise<void> {
 
   // ---- 80 落盘 + 写 DB ----
   await markProgress(job.id, 80, `writing ${blocks.length} wiki pages`);
+  const allowedRefs = new Set(placed.map((img) => img.ref));
+  let droppedRefs = 0;
   const pages = blocks.map((b) => {
-    const { frontmatter, body } = parseFrontmatter(b.content);
-    return { path: b.path, content: b.content, frontmatter, body, blockWarnings: b.warnings };
+    // 拦掉清单之外的图片引用（LLM 改写路径或凭空编造的图），否则页面里会留下永久裂图
+    const sanitized = sanitizeImageRefs(b.content, allowedRefs);
+    droppedRefs += sanitized.dropped;
+    const { frontmatter, body } = parseFrontmatter(sanitized.body);
+    return { path: b.path, content: sanitized.body, frontmatter, body, blockWarnings: b.warnings };
   });
   for (const page of pages) {
     for (const w of page.blockWarnings) jobLog.warn('block warning', { path: page.path, warning: w });
+  }
+  if (droppedRefs > 0) {
+    jobLog.warn('removed image refs that were not extracted', { count: droppedRefs });
+  }
+  const inserted = placed.filter((img) => pages.some((page) => page.content.includes(img.ref)));
+  if (inserted.length < placed.length) {
+    jobLog.warn('LLM did not insert every placed image', {
+      placed: placed.length,
+      inserted: inserted.length,
+    });
   }
 
   // 顺序刻意是「先落盘、再写 DB」：
@@ -173,7 +249,9 @@ export async function processJob(job: ClaimedJob): Promise<void> {
     source.sha256,
   ]);
   await appendLog(
-    `ingest ${source.path} → ${pages.length} 页（doc_type=${docType}${parsed.truncated ? '，LLM 输出被截断' : ''}）`,
+    `ingest ${source.path} → ${pages.length} 页` +
+      `${inserted.length > 0 ? `、${inserted.length} 张插图` : ''}` +
+      `（doc_type=${docType}${parsed.truncated ? '，LLM 输出被截断' : ''}）`,
   );
 
   // ---- 100 done ----
