@@ -112,8 +112,11 @@ export async function processJob(job: ClaimedJob): Promise<void> {
   // ---- 25 第 1 步 CoT：分析（只出 JSON） ----
   await markProgress(job.id, 25, 'step 1/2: analyzing document');
   const guidance = await ensureGuidance(source.project_id);
+  // 两步 CoT 都关掉模型内部思考（thinking: false）：思考与正文共用 max_tokens 预算，
+  // 实测生成步会思考几分钟把 32768 吃光、正文为空导致整个 job 失败。见 llm.ts 的 ChatOptions.thinking。
   const analysisRaw = await llm.chat(buildAnalyzePrompt(text, { ...guidance, images: candidates }), {
     model: cfg.llm.ingestModel,
+    thinking: false,
   });
   let analysis: Analysis;
   try {
@@ -160,6 +163,7 @@ export async function processJob(job: ClaimedJob): Promise<void> {
   );
   const generated = await llm.chat(buildGeneratePrompt(text, analysis, existingPages, placed), {
     model: cfg.llm.ingestModel,
+    thinking: false,
   });
 
   // ---- 60 防御性解析 LLM 输出的文件块 ----

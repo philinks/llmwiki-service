@@ -19,7 +19,20 @@ export interface ChatOptions {
   maxTokens?: number;
   temperature?: number;
   signal?: AbortSignal;
+  /**
+   * 是否让模型输出内部思考（reasoning）。
+   *
+   * 默认 true：思考能提升问答质量，前端也把 reasoning 单独透出给人看。
+   * ingest 的两步 CoT 显式传 false —— 思考与正文**共用同一个 max_tokens 预算**，
+   * 实测密集文档的生成步会思考 6 分钟把 32768 全吃光、content 为空，
+   * 整个 job 报「未返回任何正文内容」。关掉后同一请求 1.5s 直出正文，
+   * 页面质量由我们自己的两步 CoT 提示词与 JSON 协议保证。
+   */
+  thinking?: boolean;
 }
+
+/** 关闭思考时附带的额外请求参数（vLLM 的 Qwen 模板据此跳过 reasoning）。 */
+const NO_THINKING_BODY = { chat_template_kwargs: { enable_thinking: false } };
 
 /**
  * 上游流式输出的一个分片。
@@ -74,15 +87,19 @@ export class LlmClient {
     if (!this.cfg.stream) return this.chatOnce(messages, opts);
 
     let content = '';
+    let reasoningChars = 0;
     // ingest 要的是稳定可复现的结构化产物，温度取低值
     for await (const chunk of this.chatStream(messages, { temperature: 0.2, ...opts })) {
       if (chunk.kind === 'content') content += chunk.text;
+      else reasoningChars += chunk.text.length;
     }
     if (content.trim() === '') {
       // reasoning 模型可能把整个输出预算耗在思考上，此时 content 为空串：
       // 必须显式报错，否则上层只会看到「解析不出 JSON / 没有文件块」，排查方向是错的。
+      // 带上思考字数是有用的判据：>0 说明确实是思考吃光了预算，=0 则多半是上游提前中断。
       throw new Error(
-        `LLM 未返回任何正文内容（max_tokens=${opts.maxTokens ?? this.cfg.maxTokens}，可能被思考过程耗尽，请调大 llm.max_tokens）`,
+        `LLM 未返回任何正文内容（thinking=${opts.thinking === false ? 'off' : 'on'}，`
+          + `思考 ${reasoningChars} 字，max_tokens=${opts.maxTokens ?? this.cfg.maxTokens}）`,
       );
     }
     return content;
@@ -100,6 +117,7 @@ export class LlmClient {
         max_tokens: opts.maxTokens ?? this.cfg.maxTokens,
         temperature: opts.temperature ?? 0.2,
         stream: false,
+        ...(opts.thinking === false ? NO_THINKING_BODY : {}),
       }),
     });
     if (!res.ok) {
@@ -131,6 +149,7 @@ export class LlmClient {
         max_tokens: opts.maxTokens ?? this.cfg.maxTokens,
         temperature: opts.temperature ?? 0.3,
         stream: true,
+        ...(opts.thinking === false ? NO_THINKING_BODY : {}),
       }),
     });
     if (!res.ok || !res.body) {
