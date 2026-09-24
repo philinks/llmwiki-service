@@ -1,0 +1,82 @@
+# 周期性重复页合并：把「同一主题被编译成多页」的历史包袱收敛掉
+# （确定性聚类收拾大小写/目录/分隔符差异；--llm 叠加语义归并收拾「NVIDIA 与 英伟达」这类同义不同名），
+# 详见 backend/src/worker/merge-duplicates.ts。
+#
+# 频率取周级：合并是**破坏性**操作（删页 + 改写互链），而页面集合的变化很慢，
+# 每天跑既浪费 token 又徒增风险；排在周日 04:00，避开 graph-rebuild（03:00）与
+# repair-links（03:30），避免多个任务同时改写 wiki 目录。
+# 队列非空时脚本会自行跳过本轮（不报错），因此与 ingest worker 并发也是安全的。
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: merge-duplicates
+  labels:
+    app.kubernetes.io/name: llmwiki-merge
+    app.kubernetes.io/component: maintenance
+spec:
+  schedule: "0 4 * * 0"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      # 含两轮 LLM 调用（全量清单配对 + 逐对判定），给足时间；超时后由 k8s 终止，下一轮照常跑
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: llmwiki-merge
+        spec:
+          restartPolicy: Never
+          imagePullSecrets:
+            - name: harbor-registry-https
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            fsGroup: 1000
+          containers:
+            - name: merge-duplicates
+              image: 192.168.2.78:30443/llmwiki/backend:0.1.0
+              # 必须 Always：复用同一 tag 反复覆盖推送时，节点缓存会导致新旧内容不一致，详见 40-frontend.yaml
+              imagePullPolicy: Always
+              command: ["node", "dist/worker/merge-duplicates.js", "--all", "--apply", "--llm"]
+              env:
+                - name: NODE_ENV
+                  value: production
+                - name: CONFIG_DIR
+                  value: /etc/llmwiki
+                - name: DB_DSN
+                  valueFrom:
+                    secretKeyRef:
+                      name: llmwiki-secret
+                      key: DB_DSN
+                - name: LLM_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: llmwiki-secret
+                      key: LLM_API_KEY
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                - name: config
+                  mountPath: /etc/llmwiki
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+              resources:
+                requests:
+                  cpu: 200m
+                  memory: 256Mi
+                limits:
+                  cpu: "1"
+                  memory: 1Gi
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: llmwiki-data
+            - name: config
+              configMap:
+                name: llmwiki-config
+            - name: tmp
+              emptyDir: {}

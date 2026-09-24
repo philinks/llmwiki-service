@@ -1,6 +1,8 @@
-import { rm } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { dump as dumpYaml } from 'js-yaml';
 import { closePool, query, withTransaction } from '../db';
+import { getLlmClient, type ChatMessage } from '../llm';
 import { createLogger } from '../logger';
 import { projectWikiRoot } from '../storagePaths';
 import { rebuildProjectCommunities } from './community-rebuild';
@@ -22,9 +24,11 @@ import {
  *   entities/Coherent.md 与 entities/coherent.md（纯大小写重复）
  *   concepts/微环调制器.md 与 entities/微环调制器.md（同一主题被判成两种类型）
  *
- * 判定只做**确定性**聚类（路径/标题/别名的归一化键相同），不做语义猜测：
- * 只有 CPO 与 共封装光学 这种「同义不同名」才需要语义判断，那由生成期的提示词负责
- * （见 pageIdentity.ts），脚本只处理能一眼看穿的重复。
+ * 判定分两层：
+ *   1. 确定性聚类（路径/标题/别名的归一化键相同），收拾大小写/目录/分隔符差异；
+ *   2. 语义归并（--llm，即「路线 A」）：把全部主题页压成一行一条的清单让 LLM 找
+ *      「同义不同名」的页对（共封装光学 与 CPO、NVIDIA 与 英伟达），再附正文摘要
+ *      逐对复核，只采纳 confidence=high 的判定。默认关闭，需显式加 --llm。
  *
  * 每个簇保留「入链最多」的那页（图谱枢纽就是该主题的主页），其余并入：
  *   1. 正文：把被并入页的正文按小节追加到保留页末尾（不丢素材）；
@@ -32,20 +36,31 @@ import {
  *   3. 入链：把其它页面正文里的 [[被并入页]] 改写为 [[保留页]]，再重算这些页的出链；
  *   4. 删除被并入页（DB 行 + 磁盘文件）。
  *
+ * 合并不可逆（JuiceFS 未开回收站）：--apply 时先把每个被并入页的完整 Markdown
+ * 备份到 <wikiRoot>/.merge-backup/<时间戳>/<原 path>，出问题可人工恢复。
+ *
  * 用法：
  *   node dist/worker/merge-duplicates.js --project=光通信            # 只看自动聚类的计划
  *   node dist/worker/merge-duplicates.js --project=光通信 --apply    # 真正合并
+ *   node dist/worker/merge-duplicates.js --project=光通信 --llm      # 叠加 LLM 语义归并（dry-run）
+ *   node dist/worker/merge-duplicates.js --project=光通信 --llm --apply
  *   node dist/worker/merge-duplicates.js --project=光通信 \
  *     --pair="concepts/CPO.md=>concepts/共封装光学.md"               # 显式指定同义页（可重复）
  *   node dist/worker/merge-duplicates.js --project=光通信 --resync-links --apply
  *     # 修复悬空互链 + 全量重算出链（合并后如果发现入链变少就跑一次）
- *   node dist/worker/merge-duplicates.js --all --apply
+ *   node dist/worker/merge-duplicates.js --all --llm --apply
  *
  * --apply 前会检查 ingest 队列是否空闲（在飞任务会整页覆盖、冲掉合并结果）；
+ * 队列非空时本脚本**跳过本轮**（不报错），这样挂成 CronJob 遇到忙碌的夜晚只会少并一轮；
  * 已停 worker（replicas=0）时加 --force 放行。
  */
 
 const log = createLogger({ mod: 'worker', sub: 'merge-duplicates' });
+
+/** 轮 2 判定时每个候选页附带的正文摘要长度（够判同义即可，与 repair-links 同量级）。 */
+const PAIR_EXCERPT_CHARS = 40;
+/** 轮 2 一次 LLM 请求里塞多少对候选页（批量调用，省 token 也省往返）。 */
+const PAIR_BATCH = 20;
 
 interface PageRow {
   id: string;
@@ -74,6 +89,8 @@ function parseArgs(argv: string[]): {
   apply: boolean;
   force: boolean;
   resyncLinks: boolean;
+  llm: boolean;
+  llmLimit: number;
   pairs: Array<{ dup: string; survivor: string }>;
 } {
   let project: string | null = null;
@@ -81,6 +98,8 @@ function parseArgs(argv: string[]): {
   let apply = false;
   let force = false;
   let resyncLinks = false;
+  let llm = false;
+  let llmLimit = 200;
   const pairs: Array<{ dup: string; survivor: string }> = [];
   for (const arg of argv) {
     if (arg.startsWith('--project=')) project = arg.slice('--project='.length).trim() || null;
@@ -88,13 +107,16 @@ function parseArgs(argv: string[]): {
     else if (arg === '--apply') apply = true;
     else if (arg === '--force') force = true;
     else if (arg === '--resync-links') resyncLinks = true;
+    // 路线 A：叠加 LLM 语义归并（默认关闭，避免误并；CronJob 显式传 --llm）
+    else if (arg === '--llm') llm = true;
+    else if (arg.startsWith('--llm-limit=')) llmLimit = Number(arg.slice('--llm-limit='.length)) || 0;
     else if (arg.startsWith('--pair=')) {
       // 显式指定「被并入页 => 保留页」：用于归一化键认不出的同义页（CPO 与 共封装光学）
       const [dup, survivor] = arg.slice('--pair='.length).split('=>').map((s) => s.trim());
       if (dup && survivor) pairs.push({ dup, survivor });
     }
   }
-  return { project, all, apply, force, resyncLinks, pairs };
+  return { project, all, apply, force, resyncLinks, llm, llmLimit, pairs };
 }
 
 async function loadProjects(project: string | null, all: boolean): Promise<ProjectRow[]> {
@@ -151,8 +173,11 @@ function identityKeys(page: PageRow): string[] {
 /**
  * 按身份线索聚类（并查集）。返回的每个簇都含 2 页以上，且已按「保留页 + 被并入页」排好。
  * 保留页的选择：入链多者优先（图谱枢纽就是这个主题的主页），其次正文更长者，最后路径字典序。
+ *
+ * extraPairs 是 LLM 判定的同义页对（按页 id 表示的无向边），与确定性身份键一起并进同一张并查集，
+ * 这样「NVIDIA 与 英伟达」这类同义不同名也能与「大小写/目录重复」的簇收敛到一起。
  */
-function planMerges(pages: PageRow[]): MergePlan[] {
+function planMerges(pages: PageRow[], extraPairs: Array<[string, string]> = []): MergePlan[] {
   const parent = new Map<number, number>();
   const find = (i: number): number => {
     let root = i;
@@ -179,6 +204,13 @@ function planMerges(pages: PageRow[]): MergePlan[] {
       else union(seen, i);
     }
   });
+
+  const indexById = new Map(pages.map((page, i) => [page.id, i]));
+  for (const [aId, bId] of extraPairs) {
+    const a = indexById.get(aId);
+    const b = indexById.get(bId);
+    if (a !== undefined && b !== undefined) union(a, b);
+  }
 
   const groups = new Map<number, PageRow[]>();
   pages.forEach((page, i) => {
@@ -221,6 +253,201 @@ function planExplicitMerges(
     else groups.set(survivor.path, { survivor, dups: [dup] });
   }
   return [...groups.values()];
+}
+
+function chunk<T>(list: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
+  return out;
+}
+
+/** 从 LLM 输出里取出 JSON 数组（允许被 ```json 包裹或前后带解释文字）。 */
+function parseJsonArray(text: string): Array<Record<string, unknown>> {
+  const start = text.indexOf('[');
+  const end = text.lastIndexOf(']');
+  if (start === -1 || end <= start) return [];
+  try {
+    const parsed = JSON.parse(text.slice(start, end + 1)) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is Record<string, unknown> => !!v && typeof v === 'object');
+  } catch {
+    return [];
+  }
+}
+
+/** 候选页在提示词里的一行画像：path｜标题｜别名。 */
+function profileLine(page: PageRow): string {
+  const alias = page.aliases.length > 0 ? `｜别名: ${page.aliases.join('、')}` : '';
+  return `${page.path}｜标题: ${page.title ?? ''}${alias}`;
+}
+
+/** 正文开头若干字符（折叠空白），是 LLM 判同义的主要依据。 */
+function excerptOf(page: PageRow): string {
+  return page.body.replace(/\s+/g, ' ').slice(0, PAIR_EXCERPT_CHARS);
+}
+
+/**
+ * 轮 1（高召回）：把全部主题页压成「索引 path｜标题｜别名」清单，一次调用让模型挑出
+ * 「同一主题的不同叫法」的页对。清单不带摘要，这一轮只看名字层面的可疑关系，
+ * 允许误报（精度交给轮 2）。输出用**整数索引**而不是路径，避开模型回抄路径时的格式噪声。
+ */
+function buildPairListMessages(topicPages: PageRow[]): ChatMessage[] {
+  const lines = topicPages.map((page, i) => `[${i + 1}] ${profileLine(page)}`);
+  const system = [
+    '你是 wiki 维护助手。下面是一份主题页清单（每行一个：索引、路径、标题、别名）。',
+    '你的任务是找出**指向同一主题、却被建成了两页**的页对（同义不同名）。典型情形：',
+    '  - 中英文/全称与缩写：共封装光学 与 CPO、硅光子学 与 Silicon Photonics；',
+    '  - 厂商名与其中文名：NVIDIA 与 英伟达、Coherent 与 相干；',
+    '  - 型号写法、标点/分隔符差异、目录放错（concept 与 entity 混用）。',
+    '以下**不算**同一主题，不要输出：',
+    '  - 上位通用概念与其下的具体实现/厂商专有设计或产品型号'
+      + '（「行波电极」与「Trail行波电极」是两个主题）；',
+    '  - 名字里含有相同词但讲的是不同东西（「行波电极」与「Coherent 行波电极高速 EML 方案」）。',
+    '宁可少报也不要错报：拿不准的一律不要输出。',
+    '只输出 JSON 数组，不要输出任何解释、前后缀或 Markdown 代码围栏。',
+  ].join('\n');
+  const user = [
+    '【主题页清单】',
+    ...lines,
+    '【输出要求】',
+    '输出形如：[{"a": 12, "b": 37}, {"a": 5, "b": 88}]',
+    'a、b 是清单里方括号中的整数索引，且 a < b。没有同义页对时输出 []。',
+  ].join('\n');
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: user },
+  ];
+}
+
+/**
+ * 轮 2（高精度）：对轮 1 挑出的候选页对逐对附正文摘要，让模型判定是否同一主题并给置信度。
+ * 只采纳 confidence=high —— 合并不可逆，模型对「上位/下位」这类近似关系常给 low。
+ */
+function buildPairJudgeMessages(pairs: Array<{ a: PageRow; b: PageRow }>): ChatMessage[] {
+  const blocks: string[] = [];
+  pairs.forEach((pair, i) => {
+    blocks.push(
+      `### ${i + 1}`,
+      `  A: ${profileLine(pair.a)}｜摘要: ${excerptOf(pair.a)}`,
+      `  B: ${profileLine(pair.b)}｜摘要: ${excerptOf(pair.b)}`,
+      '',
+    );
+  });
+  const system = [
+    '你是 wiki 维护助手，负责判断两页是否讲的是**同一个主题**（同一主题被建成了两页）。',
+    '只有同一主题的不同叫法才算同一：中英文全称/缩写、厂商名与中文名、型号写法、'
+      + '标点分隔符差异、目录放错（concept 与 entity 混用）。',
+    '以下**不算**同一主题，一律给 same=false：',
+    '  - 上位通用概念与其下的具体实现/厂商专有设计或产品型号（如「行波电极」与「Trail行波电极」）；',
+    '  - 名字里含相同词但讲的是不同主题；',
+    '  - 一方是另一方的下位细分主题（细分应当自己成页）。',
+    '只输出 JSON 数组，不要输出任何解释、前后缀或 Markdown 代码围栏。',
+  ].join('\n');
+  const user = [
+    '【待判定的页对】',
+    ...blocks,
+    '【输出要求】',
+    '为每一对输出一项，形如：',
+    '  {"id": 1, "same": true, "confidence": "high"}',
+    'id 是上面 ### 后的整数。',
+    '只有当两页**确实是同一主题**时才给 same=true 且 confidence="high"；',
+    '任何犹豫、部分相似、上位/下位关系，都请给 same=false 或 confidence="low"（low 会被忽略）。',
+  ].join('\n');
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: user },
+  ];
+}
+
+/**
+ * 路线 A：LLM 页对级语义归并，解决「同一概念被建成了两个都已存在的页面」
+ * （entities/NVIDIA.md 与 entities/英伟达.md 并存，归一化键认不出、确定性聚类并不到一起）。
+ *
+ * 两轮调用：
+ *   轮 1 高召回：全部主题页压成一行一条的清单，一次调用挑出可疑页对（整数索引对）；
+ *   轮 2 高精度：对候选页对附正文摘要逐对判定，只采纳 confidence=high。
+ * 返回按页 id 表示的无向边，交给 planMerges 的并查集与确定性聚类一起收敛。
+ */
+async function llmSynonymPairs(
+  topicPages: PageRow[],
+  llmLimit: number,
+): Promise<Array<[string, string]>> {
+  const out: Array<[string, string]> = [];
+  if (topicPages.length < 2 || llmLimit <= 0) return out;
+  const llm = getLlmClient();
+
+  // ---- 轮 1：全量清单 → 可疑页对（索引对） ----
+  const rawPairs: Array<[number, number]> = [];
+  try {
+    const text = await llm.chat(buildPairListMessages(topicPages), {
+      maxTokens: 4096,
+      // temperature 0：同一份输入要能得出同一份结论，否则「并 or 不并」会在两次运行间摇摆
+      temperature: 0,
+      thinking: false,
+    });
+    for (const item of parseJsonArray(text)) {
+      const a = Number(item.a);
+      const b = Number(item.b);
+      if (!Number.isInteger(a) || !Number.isInteger(b) || a === b) continue;
+      const lo = Math.min(a, b) - 1;
+      const hi = Math.max(a, b) - 1;
+      if (lo < 0 || hi >= topicPages.length) continue;
+      rawPairs.push([lo, hi]);
+    }
+  } catch (err) {
+    log.warn('llm pair list failed, skipped', { err: String(err) });
+    return out;
+  }
+
+  const seen = new Set<string>();
+  const unique: Array<[number, number]> = [];
+  for (const [lo, hi] of rawPairs) {
+    const key = `${lo}:${hi}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push([lo, hi]);
+  }
+  const limited = unique.slice(0, llmLimit);
+  process.stdout.write(
+    `[merge-duplicates] LLM 轮1：主题页 ${topicPages.length} 页 → 可疑页对 ${unique.length} 对`
+      + `${unique.length > limited.length ? `（按 --llm-limit=${llmLimit} 截断）` : ''}\n`,
+  );
+  if (limited.length === 0) return out;
+
+  // ---- 轮 2：附摘要逐对判定，只收 high ----
+  const pairRows: Array<{ a: PageRow; b: PageRow }> = [];
+  for (const [lo, hi] of limited) {
+    const a = topicPages[lo];
+    const b = topicPages[hi];
+    if (a && b) pairRows.push({ a, b });
+  }
+  let accepted = 0;
+  for (const batch of chunk(pairRows, PAIR_BATCH)) {
+    let text: string;
+    try {
+      text = await llm.chat(buildPairJudgeMessages(batch), {
+        maxTokens: 2048,
+        temperature: 0,
+        thinking: false,
+      });
+    } catch (err) {
+      log.warn('llm pair judge batch failed, skipped', { err: String(err) });
+      continue;
+    }
+    for (const item of parseJsonArray(text)) {
+      const id = Number(item.id);
+      if (!Number.isInteger(id) || id < 1 || id > batch.length) continue;
+      // 只接受 high：模型对「上位/下位」这类近似关系常常给 low，静默采纳会把页并错
+      if (item.same !== true || item.confidence !== 'high') continue;
+      const pair = batch[id - 1];
+      if (!pair) continue;
+      out.push([pair.a.id, pair.b.id]);
+      accepted += 1;
+      process.stdout.write(`    ~ 同义页对：${pair.a.path} ⟷ ${pair.b.path}（high）\n`);
+    }
+  }
+  process.stdout.write(`[merge-duplicates] LLM 轮2：采纳 ${accepted} 对（confidence=high）\n`);
+  return out;
 }
 
 /**
@@ -421,18 +648,43 @@ async function resyncLinks(project: ProjectRow, apply: boolean): Promise<void> {
   );
 }
 
+/**
+ * 合并不可逆：JuiceFS 未开回收站，上次 CPO 合并丢过约 5900 字无法找回。
+ * 落库前把每个被并入页的完整 Markdown（frontmatter + 正文）按原路径备份到
+ * <wikiRoot>/.merge-backup/<时间戳>/，出问题可人工从备份恢复。
+ */
+async function backupDups(project: ProjectRow, dups: PageRow[]): Promise<string> {
+  const ts = new Date().toISOString().replace(/[:.]/g, '-');
+  const root = join(projectWikiRoot(project.id), '.merge-backup', ts);
+  for (const dup of dups) {
+    const dest = join(root, dup.path);
+    await mkdir(dirname(dest), { recursive: true });
+    await writeFile(dest, renderPage(dup.frontmatter, dup.body), 'utf8');
+  }
+  return root;
+}
+
 async function mergeProject(
   project: ProjectRow,
-  apply: boolean,
-  pairs: Array<{ dup: string; survivor: string }>,
+  opts: ReturnType<typeof parseArgs>,
 ): Promise<void> {
+  const { apply, pairs } = opts;
   const pages = await loadPages(project.id);
-  const plans = pairs.length > 0 ? planExplicitMerges(pages, pairs) : planMerges(pages);
+  // 路线 A：LLM 语义归并（--llm）只在自动聚类模式下叠加；显式 --pair 时以人工指定为准
+  const extraPairs = opts.llm && pairs.length === 0
+    ? await llmSynonymPairs(
+      pages.filter(isTopicRow).sort((a, b) => a.path.localeCompare(b.path)),
+      opts.llmLimit,
+    )
+    : [];
+  const plans = pairs.length > 0 ? planExplicitMerges(pages, pairs) : planMerges(pages, extraPairs);
   const dupCount = plans.reduce((sum, p) => sum + p.dups.length, 0);
   process.stdout.write(
     `[merge-duplicates] project=${project.name} pages=${pages.length} `
       + `clusters=${plans.length} dups=${dupCount}`
-      + `${pairs.length > 0 ? '（仅处理 --pair 显式指定的组合）' : '（自动聚类：路径/标题归一化键相同）'}\n`,
+      + `${pairs.length > 0
+        ? '（仅处理 --pair 显式指定的组合）'
+        : `（自动聚类：路径/标题归一化键${opts.llm ? ' + LLM 语义归并' : ''}）`}\n`,
   );
   if (plans.length === 0) {
     process.stdout.write('[merge-duplicates] 没有发现可合并的重复页\n');
@@ -447,6 +699,10 @@ async function mergeProject(
     process.stdout.write('[merge-duplicates] 这是 dry-run，未做任何修改（加 --apply 才会合并）\n');
     return;
   }
+
+  // ---- 0. 备份：合并不可逆，先把被并入页的完整 Markdown 落盘 ----
+  const backupRoot = await backupDups(project, plans.flatMap((p) => p.dups));
+  process.stdout.write(`[merge-duplicates] 已备份 ${dupCount} 个被并入页 → ${backupRoot}\n`);
 
   // ---- 1. 先把所有引用页的正文改写出来（含保留页自身、以及被并入页之间的互链） ----
   const rewritten = new Map<string, string>();
@@ -574,33 +830,34 @@ async function mergeProject(
 /**
  * 队列必须空闲才能落库：在飞任务的 generate 步是在任务开始时读的正文，
  * 若此刻合并/重写改动了同一页，任务结束时整页覆盖会把改动冲掉（实测踩过）。
+ * 队列非空时**跳过本轮**（返回 false），不抛错 —— 挂成 CronJob 时只会少并一轮，不会把 job 标失败。
  * 已停 worker 时可用 --force 放行（此时残留的 running 任务不会再写回）。
  */
-async function assertQueueIdle(force: boolean): Promise<void> {
+async function queueIdle(force: boolean): Promise<boolean> {
   const rows = await query<{ n: string }>(
     `SELECT count(*) AS n FROM ingest_jobs WHERE state IN ('pending', 'running')`,
   );
   const pending = Number(rows[0]?.n ?? 0);
-  if (pending === 0) return;
+  if (pending === 0) return true;
   if (force) {
     process.stdout.write(
       `[merge-duplicates] 警告：队列仍有 ${pending} 个 pending/running，已按 --force 继续（确认 worker 已停）\n`,
     );
-    return;
+    return true;
   }
-  throw new Error(
-    `ingest 队列非空（${pending} 个 pending/running）：请等队列跑完再执行，`
-      + '否则在飞任务的整页覆盖会冲掉本次合并结果',
+  process.stdout.write(
+    `[merge-duplicates] ingest 队列非空（${pending} 个 pending/running），本轮跳过（避免被在飞任务整页覆盖）\n`,
   );
+  return false;
 }
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
-  if (args.apply) await assertQueueIdle(args.force);
+  if (args.apply && !(await queueIdle(args.force))) return;
   const projects = await loadProjects(args.project, args.all);
   for (const project of projects) {
     if (args.resyncLinks) await resyncLinks(project, args.apply);
-    else await mergeProject(project, args.apply, args.pairs);
+    else await mergeProject(project, args);
   }
 }
 

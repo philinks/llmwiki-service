@@ -20,6 +20,7 @@ resources:
   # 不含 50-ingress.yaml：集群里没有可用的 IngressClass，入口改由 frontend-svc 的 LoadBalancer 承担
   - deploy/k8s/60-cronjob-graph.yaml
   - deploy/k8s/61-cronjob-links.yaml
+  - deploy/k8s/62-cronjob-merge.yaml
 
 configMapGenerator:
   # PostgreSQL 首次初始化时执行 /docker-entrypoint-initdb.d/schema.sql
