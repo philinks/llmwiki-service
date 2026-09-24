@@ -42,12 +42,18 @@ function progressOf(job: JobItem): number {
 export default function IngestPanel({ project, onChanged }: IngestPanelProps) {
   const [sources, setSources] = useState<SourceItem[]>([])
   const [jobs, setJobs] = useState<JobItem[]>([])
-  const [file, setFile] = useState<File | null>(null)
+  const [files, setFiles] = useState<File[]>([])
   const [targetPath, setTargetPath] = useState('')
   const [articleUrl, setArticleUrl] = useState('')
   const [busy, setBusy] = useState(false)
   const [urlBusy, setUrlBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  /** 批量上传的进度：done 是已处理完的个数（含失败），仅在 busy 期间非空。 */
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null)
+  /** 批量上传的失败明细。total 要单独存：上传完 files 已清空，渲染时拿不到原始个数。 */
+  const [failure, setFailure] = useState<{ total: number; items: { name: string; reason: string }[] } | null>(
+    null,
+  )
 
   const aliveRef = useRef(true)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -84,22 +90,48 @@ export default function IngestPanel({ project, onChanged }: IngestPanelProps) {
     }
   }, [refreshJobs, refreshSources])
 
+  /**
+   * 批量上传：逐个串行，而不是 Promise.all 并发。
+   *
+   *  - 后端收文件用 memoryStorage，单文件上限 100MB；并发 N 个等于同时把 N 份文件读进内存，
+   *    选中 10 个大 PDF 就足以打爆 api 容器的内存。
+   *  - 串行还能把「第几个 / 共几个」如实显示出来，否则只能干等一个转圈。
+   *
+   * 单个文件失败不中断整批（常见失败是「超过 100MB」「路径非法」，与其它文件无关），
+   * 收齐失败明细后一次性展示，成功的那部分照常入队。
+   */
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!file || busy) return
+    if (files.length === 0 || busy) return
     setBusy(true)
     setError(null)
+    setFailure(null)
+    // 目标路径是「文件名」而非目录，只有单个文件时才有意义；批量一律用各自文件名
+    const path = files.length === 1 ? targetPath.trim() || undefined : undefined
+    const failed: { name: string; reason: string }[] = []
     try {
-      await uploadSource(file, project, targetPath.trim() || undefined)
-      setFile(null)
+      for (const [index, item] of files.entries()) {
+        if (!aliveRef.current) return
+        setProgress({ done: index, total: files.length })
+        try {
+          await uploadSource(item, project, path)
+        } catch (err) {
+          failed.push({ name: item.name, reason: errMessage(err) })
+        }
+      }
+      if (!aliveRef.current) return
+      const total = files.length
+      setFiles([])
       setTargetPath('')
       if (fileInputRef.current) fileInputRef.current.value = ''
+      setFailure(failed.length > 0 ? { total, items: failed } : null)
       await Promise.all([refreshSources(), refreshJobs()])
       onChanged()
-    } catch (err) {
-      setError(errMessage(err))
     } finally {
-      if (aliveRef.current) setBusy(false)
+      if (aliveRef.current) {
+        setBusy(false)
+        setProgress(null)
+      }
     }
   }
 
@@ -152,30 +184,52 @@ export default function IngestPanel({ project, onChanged }: IngestPanelProps) {
   }
 
   const onFileChange = (event: ChangeEvent<HTMLInputElement>) => {
-    setFile(event.target.files?.[0] ?? null)
+    setFiles(Array.from(event.target.files ?? []))
   }
+
+  // 批量时目标路径无意义（它是文件名，不是目录），且按钮要如实说明会导入几个
+  const batch = files.length > 1
+  const submitLabel = busy
+    ? progress
+      ? `上传中 ${progress.done + 1}/${progress.total}`
+      : '上传中'
+    : batch
+      ? `上传并 ingest（${files.length} 个）`
+      : '上传并 ingest'
 
   return (
     <div className="panel-stack">
       <form className="upload-form" onSubmit={submit}>
         <label className="field">
-          <span>原始文档（PDF / docx / pptx / Markdown / 图片）</span>
-          <input ref={fileInputRef} type="file" onChange={onFileChange} />
+          <span>原始文档（PDF / docx / pptx / Markdown / 图片，可多选）</span>
+          <input ref={fileInputRef} type="file" multiple disabled={busy} onChange={onFileChange} />
         </label>
+        {batch && (
+          <ul className="file-list">
+            {files.map((item, index) => (
+              <li key={`${item.name}-${index}`}>
+                <span className="file-name">{item.name}</span>
+                <span className="muted">{formatSize(item.size)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
         <p className="muted hint">
           PDF 有文本层时直读；扫描件与图片（png/jpg/webp/tif）走 OCR 识别，页数多时较慢。
+          {batch && ' 已选多个文件，将按各自文件名逐个上传，某个失败不影响其余。'}
         </p>
         <label className="field">
           <span>目标路径（可选）</span>
           <input
             type="text"
             value={targetPath}
-            placeholder="相对本领域 raw 目录，例如 report.pdf"
+            disabled={batch}
+            placeholder={batch ? '批量导入时使用各自文件名' : '相对本领域 raw 目录，例如 report.pdf'}
             onChange={(event) => setTargetPath(event.target.value)}
           />
         </label>
-        <button type="submit" className="primary" disabled={!file || busy}>
-          {busy ? '上传中' : '上传并 ingest'}
+        <button type="submit" className="primary" disabled={files.length === 0 || busy}>
+          {submitLabel}
         </button>
       </form>
 
@@ -195,6 +249,23 @@ export default function IngestPanel({ project, onChanged }: IngestPanelProps) {
       </form>
 
       {error && <p className="error-text">操作失败：{error}</p>}
+
+      {failure && (
+        <div className="error-text">
+          <p>
+            {failure.total === failure.items.length
+              ? `全部 ${failure.total} 个文件上传失败：`
+              : `${failure.total - failure.items.length} 个上传成功，${failure.items.length} 个失败：`}
+          </p>
+          <ul className="failure-list">
+            {failure.items.map((item, index) => (
+              <li key={`${item.name}-${index}`}>
+                <span className="file-name">{item.name}</span>：{item.reason}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       <section className="sub-section">
         <h3>ingest 进度（每 3 秒刷新）</h3>
