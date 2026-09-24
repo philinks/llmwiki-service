@@ -6,7 +6,14 @@ import { projectRawRoot } from '../storagePaths';
 import { extractText, resolveWithinRoot } from './extract';
 import { extractImages, sanitizeImageRefs } from './images';
 import { rebuildProjectCommunities } from './community-rebuild';
-import { parseFileBlocks } from './parseFileBlocks';
+import { parseFileBlocks, type ParsedBlock } from './parseFileBlocks';
+import {
+  MAX_PAGE_CANDIDATES,
+  buildPageIndex,
+  canonicalizeBlockPath,
+  reconcileSuggestedPages,
+  type PageIndex,
+} from './pageIdentity';
 import {
   buildAnalyzePrompt,
   buildGeneratePrompt,
@@ -20,6 +27,8 @@ import {
   appendLog,
   ensureGuidance,
   extractWikilinks,
+  loadPageBodies,
+  loadPageCandidates,
   parseFrontmatter,
   sha256Hex,
   syncLinks,
@@ -41,6 +50,38 @@ import {
 const MAX_PAGES_PER_JOB = 50;
 
 const log = createLogger({ mod: 'worker', sub: 'ingest' });
+
+/**
+ * 落库前的路径校正 + 同批去重：
+ *   1. 路径与既有页同键（大小写/目录/分隔符差异）→ 改写为既有页路径，并回既有页；
+ *   2. 校正后撞到同一路径的两个块 → 正文按出现顺序拼接成一页（模型偶尔会把同一页写两遍）。
+ * 提示词已经要求只用 suggested_pages 里的路径，这里是「模型漂移也要收敛」的兜底。
+ */
+function mergeDuplicateBlocks(
+  blocks: ParsedBlock[],
+  index: PageIndex,
+  jobLog: ReturnType<typeof log.child>,
+): ParsedBlock[] {
+  const byPath = new Map<string, ParsedBlock>();
+  for (const block of blocks) {
+    const path = canonicalizeBlockPath(block.path, index);
+    if (path !== block.path) {
+      jobLog.warn('block path merged into existing page', { from: block.path, to: path });
+    }
+    const prev = byPath.get(path);
+    if (!prev) {
+      byPath.set(path, { ...block, path });
+      continue;
+    }
+    jobLog.warn('duplicate blocks in one batch merged', { path });
+    byPath.set(path, {
+      path,
+      content: `${prev.content.trimEnd()}\n\n${block.content.trim()}`,
+      warnings: [...prev.warnings, ...block.warnings],
+    });
+  }
+  return [...byPath.values()];
+}
 
 export async function processJob(job: ClaimedJob): Promise<void> {
   const cfg = getConfig();
@@ -112,12 +153,20 @@ export async function processJob(job: ClaimedJob): Promise<void> {
   // ---- 25 第 1 步 CoT：分析（只出 JSON） ----
   await markProgress(job.id, 25, 'step 1/2: analyzing document');
   const guidance = await ensureGuidance(source.project_id);
+  // 候选页清单：两步 CoT 共用同一份。第 1 步据此判定每条建议页是「新建」还是「复用既有页」，
+  // 第 2 步据此改写既有页。此前第 1 步完全看不到已有页面，是同一主题被反复建页的直接原因。
+  const pageCandidates = await loadPageCandidates(source.project_id, MAX_PAGE_CANDIDATES);
+  const pageIndex = buildPageIndex(pageCandidates);
+  jobLog.info('page candidates loaded', { candidates: pageCandidates.length });
   // 两步 CoT 都关掉模型内部思考（thinking: false）：思考与正文共用 max_tokens 预算，
   // 实测生成步会思考几分钟把 32768 吃光、正文为空导致整个 job 失败。见 llm.ts 的 ChatOptions.thinking。
-  const analysisRaw = await llm.chat(buildAnalyzePrompt(text, { ...guidance, images: candidates }), {
-    model: cfg.llm.ingestModel,
-    thinking: false,
-  });
+  const analysisRaw = await llm.chat(
+    buildAnalyzePrompt(text, { ...guidance, images: candidates, candidates: pageCandidates }),
+    {
+      model: cfg.llm.ingestModel,
+      thinking: false,
+    },
+  );
   let analysis: Analysis;
   try {
     analysis = parseAnalysisJson(analysisRaw);
@@ -125,10 +174,26 @@ export async function processJob(job: ClaimedJob): Promise<void> {
     jobLog.warn('step 1 analysis output unparsable', { raw: analysisRaw.slice(0, 500) });
     throw err;
   }
+  // 校验并回填建议页：LLM 给的路径必须真的对应一页，且不能是既有页的「另一种写法」
+  // （大小写、目录、分隔符差异）；对不上的一律并回既有页，杜绝同主题多页。
+  const reconciled = reconcileSuggestedPages(analysis.suggested_pages, pageIndex);
+  if (reconciled.remap.size > 0) {
+    jobLog.info('suggested pages merged into existing pages', {
+      remap: [...reconciled.remap].map(([from, to]) => `${from} → ${to}`).join(', '),
+    });
+  }
+  analysis.suggested_pages = reconciled.pages;
+  // 图片归属跟着路径改写走，否则第 2 步会把图挂到不存在的页面上
+  for (const img of analysis.images) {
+    const to = reconciled.remap.get(img.forPage);
+    if (to) img.forPage = to;
+  }
   jobLog.info('step 1 done', {
     topics: analysis.topics.length,
     entities: analysis.entities.length,
     contradictions: analysis.contradictions.length,
+    pages: analysis.suggested_pages.length,
+    reuse: analysis.suggested_pages.filter((p) => p.action === 'existing').length,
   });
 
   // 图片归属同样要校验：LLM 看不到图，可能给出不存在的编号、或把图挂到它没打算建的页面上。
@@ -155,16 +220,22 @@ export async function processJob(job: ClaimedJob): Promise<void> {
   }
   jobLog.info('images placed', { candidates: candidates.length, placed: placed.length });
 
-  // ---- 40 第 2 步 CoT：生成多页 Markdown（注入已有页面清单以复用/互链） ----
+  // ---- 40 第 2 步 CoT：生成多页 Markdown（注入候选页清单 + 待改写页全文） ----
   await markProgress(job.id, 40, 'step 2/2: generating wiki pages');
-  const existingPages = await query<{ path: string; title: string | null }>(
-    `SELECT path, title FROM wiki_pages WHERE project_id = $1 ORDER BY updated_at DESC LIMIT 500`,
-    [source.project_id],
+  // 要改写的既有页必须把「现有全文」交给 LLM：只给路径等于让它整页覆盖，
+  // 旧来源的素材会在第二次 ingest 时被抹掉（upsert 是 SET body = EXCLUDED.body）。
+  const rewritePaths = analysis.suggested_pages
+    .filter((p) => p.action === 'existing')
+    .map((p) => p.path);
+  const existingBodies = await loadPageBodies(source.project_id, rewritePaths);
+  jobLog.info('pages to rewrite', { requested: rewritePaths.length, loaded: existingBodies.length });
+  const generated = await llm.chat(
+    buildGeneratePrompt(text, analysis, pageCandidates, existingBodies, placed),
+    {
+      model: cfg.llm.ingestModel,
+      thinking: false,
+    },
   );
-  const generated = await llm.chat(buildGeneratePrompt(text, analysis, existingPages, placed), {
-    model: cfg.llm.ingestModel,
-    thinking: false,
-  });
 
   // ---- 60 防御性解析 LLM 输出的文件块 ----
   await markProgress(job.id, 60, 'parsing generated file blocks');
@@ -173,7 +244,8 @@ export async function processJob(job: ClaimedJob): Promise<void> {
   if (parsed.blocks.length === 0) {
     throw new Error('LLM 未产出任何可用的文件块（输出格式漂移，请检查提示词/模型）');
   }
-  let blocks = parsed.blocks;
+  // 最后一道确定性防线：把「既有页的另一种写法」并回既有页（提示词已要求，但模型仍会漂移）
+  let blocks = mergeDuplicateBlocks(parsed.blocks, pageIndex, jobLog);
   if (blocks.length > MAX_PAGES_PER_JOB) {
     jobLog.warn('too many file blocks, only first N kept', {
       total: blocks.length,
@@ -194,6 +266,20 @@ export async function processJob(job: ClaimedJob): Promise<void> {
     const sanitized = sanitizeImageRefs(b.content, allowedRefs);
     droppedRefs += sanitized.dropped;
     const { frontmatter, body } = parseFrontmatter(sanitized.body);
+    // 改写的既有页：type/title 一律沿用既有页，避免同一主题在 concept/entity 之间来回翻
+    const canonical = pageIndex.byPath.get(b.path.trim().toLowerCase());
+    if (canonical?.type) frontmatter.type = canonical.type;
+    if (canonical?.title) frontmatter.title = canonical.title;
+    // 别名取并集：既有页的 aliases 是「同一主题的其它叫法」的权威记录（合并脚本也往里写），
+    // 模型这次没写全就沿用旧的，否则 [[CPO]] 这类互链会因别名丢失而解析不到
+    if (canonical) {
+      const incoming = Array.isArray(frontmatter.aliases)
+        ? frontmatter.aliases.filter((a): a is string => typeof a === 'string' && a.trim() !== '')
+        : [];
+      const merged = [...new Set([...canonical.aliases, ...incoming])];
+      if (merged.length > 0) frontmatter.aliases = merged;
+      else delete frontmatter.aliases;
+    }
     return { path: b.path, content: sanitized.body, frontmatter, body, blockWarnings: b.warnings };
   });
   for (const page of pages) {

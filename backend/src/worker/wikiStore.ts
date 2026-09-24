@@ -4,9 +4,10 @@ import { dirname } from 'node:path';
 import { load as parseYaml } from 'js-yaml';
 import type { PoolClient } from 'pg';
 import { getConfig } from '../config';
-import { queryOne } from '../db';
+import { query, queryOne } from '../db';
 import { createLogger } from '../logger';
 import { projectWikiRoot } from '../storagePaths';
+import type { PageCandidate } from './pageIdentity';
 import { resolveWithinRoot } from './extract';
 
 /**
@@ -39,23 +40,112 @@ export const DEFAULT_SCHEMA = [
   '- synthesis：跨来源的综合分析',
   '- comparison：并排比较',
   '',
+  '## 一个主题一页（最重要的约定）',
+  '',
+  '同一个主题只能有一个页面。多篇文章反复讲到同一个东西时，应当**改写同一页**，',
+  '而不是各自新建一页 —— 重复页会让入链被摊薄、图谱出现多个孤立的同名节点。',
+  '',
+  '- 同一主题的不同叫法（中文全称/英文缩写/俗称/型号写法）属于**同一页**，',
+  '  其它叫法写进 frontmatter.aliases，不要为缩写单独建页。',
+  '- 路径（path）全局唯一且大小写敏感，因此**一律用小写或中文原名**：',
+  '  `entities/Coherent.md` 与 `entities/coherent.md` 是重复页，只允许存在一个。',
+  '- 同一主题也不要因「类型不同」而分建两页：`concepts/微环调制器.md` 与',
+  '  `entities/微环调制器.md` 必须收敛成一页，类型以先建立的那页为准。',
+  '',
+  '## 命名约定',
+  '',
+  '- 概念页用中文全称：`concepts/共封装光学.md`，英文缩写 CPO 进 aliases。',
+  '- 实体页用其正式名称（公司/产品/型号/人名的官方写法）：`entities/Marvell.md`，',
+  '  不要另建 `entities/迈威尔.md`。',
+  '- 标题里不要带「技术」「概述」「简介」这类后缀来区分同名主题 —— 那通常是在为同一个',
+  '  概念造第二页；确有必要的区分请体现在正文里。',
+  '',
+  '## concept 还是 entity',
+  '',
+  '- concept：可被「是什么/为什么/怎么做」定义的技术、方法、架构、指标、协议、工艺。',
+  '- entity：可指认的具体对象 —— 组织、人物、产品、型号、标准组织、地点。',
+  '- 一个名字只能落在其中一个目录下；拿不准时按「它是不是一个具体的东西」判断。',
+  '',
   '## frontmatter 字段',
   '',
   '- type：页面类型（上面六种之一，必填）',
   '- title：页面标题（必填，字符串）',
+  '- aliases：别名数组（可选）—— 同一主题的其它叫法，供检索与 [[链接]] 解析使用',
   '- tags：标签数组',
   '- source：来源引用（raw/sources 下的相对路径或 sources/ 下的摘要页路径）',
   '',
   '## 正文约定',
   '',
   '- 正文首行用 `# 标题`。',
-  '- 引用其它页面一律用 [[path]]（不带 .md 后缀也可）。',
+  '- 引用其它页面一律用 [[path]]（不带 .md 后缀也可）；指向已有页面时必须用它的确切路径。',
   '- 与既有内容矛盾处用 `> [!warning] 冲突` 标注。',
   '',
 ].join('\n');
 
 export function sha256Hex(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+/** 去掉包裹的成对引号（单/双），没有引号则原样返回。 */
+function unquote(value: string): string {
+  const v = value.trim();
+  const quoted =
+    v.length >= 2 &&
+    ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")));
+  return quoted ? v.slice(1, -1).trim() : v;
+}
+
+/**
+ * YAML 整体解析失败时的逐行兜底：目标是「把字段抢救出来」而不是完整还原 YAML 语义。
+ *
+ * 触发场景很常见 —— 模型把带冒号的值不加引号（`source: AMD: CPO 光收发器的光电协同设计`），
+ * js-yaml 判定 `bad indentation of a mapping entry`，整段 frontmatter 被丢掉，
+ * 连带 aliases 一起丢，[[别名]] 互链随即解析不到。这里按行抢救标量字段：
+ * 值取第一个冒号之后的整段（值里的冒号原样保留），并支持 `key: [a, b]` 与 `- item` 两种数组写法。
+ */
+function salvageFrontmatter(yaml: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  let arrayKey: string | null = null;
+
+  for (const rawLine of yaml.split('\n')) {
+    const line = rawLine.trimEnd();
+    if (line.trim() === '') continue;
+
+    const item = /^\s*-\s+(.*)$/.exec(line);
+    if (item && arrayKey) {
+      const value = unquote(item[1] ?? '');
+      if (value) {
+        const list = (out[arrayKey] as string[] | undefined) ?? [];
+        list.push(value);
+        out[arrayKey] = list;
+      }
+      continue;
+    }
+
+    const kv = /^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$/.exec(line);
+    if (!kv) continue;
+    const key = kv[1] as string;
+    const value = (kv[2] ?? '').trim();
+
+    if (value === '') {
+      // `key:` 后面跟 `- item` 列表
+      arrayKey = key;
+      if (!Array.isArray(out[key])) out[key] = [];
+      continue;
+    }
+
+    arrayKey = null;
+    if (value.startsWith('[')) {
+      out[key] = value
+        .replace(/^\[|\]$/g, '')
+        .split(',')
+        .map((s) => unquote(s))
+        .filter((s) => s !== '');
+      continue;
+    }
+    out[key] = unquote(value);
+  }
+  return out;
 }
 
 /** 解析 YAML frontmatter；解析失败不抛错（LLM 输出可能漂移），返回空 frontmatter + 原文 body。 */
@@ -76,9 +166,15 @@ export function parseFrontmatter(content: string): {
     log.warn('frontmatter is not a mapping, ignored');
     return { frontmatter: {}, body };
   } catch (err) {
-    // 非法 YAML：整页仍然要保住 —— 用原文作为 body，frontmatter 置空，由上层 warning 提示
-    log.warn('frontmatter parse failed, keeping raw content', { err: String(err) });
-    return { frontmatter: {}, body: content };
+    // 非法 YAML：整段丢弃会连 aliases 一起丢（互链随之失效），先逐行抢救字段，
+    // 抢救到的 frontmatter 仍然可用；正文用 frontmatter 之后的部分，不重复保留原文。
+    const salvaged = salvageFrontmatter(match[1] ?? '');
+    const keys = Object.keys(salvaged);
+    log.warn('frontmatter parse failed, salvaged fields line by line', {
+      err: String(err),
+      keys,
+    });
+    return { frontmatter: salvaged, body };
   }
 }
 
@@ -194,12 +290,72 @@ export async function upsertPage(client: PoolClient, input: UpsertPageInput): Pr
   return id;
 }
 
+/** 候选页清单里每页附带的正文摘要长度：够 LLM 判断同义，又不至于把提示词撑爆。 */
+const CANDIDATE_EXCERPT_CHARS = 200;
+
+/**
+ * 取候选页清单（供两步 CoT 判重/复用）。
+ *
+ * 排序是「入链数降序，其次最近更新」而不是单纯按更新时间：入链多的页是图谱枢纽，
+ * 也正是最容易被 LLM 重复建页的主题（CPO 这类被反复讲到的概念入链最多），
+ * 必须保证它们不会被「最近 500 条」这种排序挤出清单 —— 实测正是这个原因让
+ * 第 2 步生成时看不到 concepts/CPO.md，于是又建了 concepts/CPO技术.md。
+ */
+export async function loadPageCandidates(
+  projectId: string,
+  limit: number,
+): Promise<PageCandidate[]> {
+  const rows = await query<{
+    path: string;
+    title: string | null;
+    type: string | null;
+    excerpt: string | null;
+    aliases: string[] | null;
+    inlinks: string;
+  }>(
+    `SELECT p.path, p.title, p.type,
+            left(regexp_replace(coalesce(p.body, ''), '\\s+', ' ', 'g'), $3::int) AS excerpt,
+            COALESCE((SELECT array_agg(a)::text[]
+                        FROM jsonb_array_elements_text(
+                          CASE WHEN jsonb_typeof(p.frontmatter->'aliases') = 'array'
+                               THEN p.frontmatter->'aliases' ELSE '[]'::jsonb END) AS a),
+                     '{}'::text[]) AS aliases,
+            (SELECT count(*) FROM wiki_links l WHERE l.to_page = p.id) AS inlinks
+       FROM wiki_pages p
+      WHERE p.project_id = $1
+      ORDER BY inlinks DESC, p.updated_at DESC
+      LIMIT $2`,
+    [projectId, limit, CANDIDATE_EXCERPT_CHARS],
+  );
+  return rows.map((r) => ({
+    path: r.path,
+    title: r.title,
+    type: r.type,
+    excerpt: (r.excerpt ?? '').trim(),
+    aliases: r.aliases ?? [],
+    // count(*) 是 BIGINT，pg 返回字符串
+    inlinks: Number(r.inlinks),
+  }));
+}
+
+/** 取指定页面的完整正文：生成阶段要改写既有页，必须先把它现有内容交给 LLM（否则等于整页覆盖）。 */
+export async function loadPageBodies(
+  projectId: string,
+  paths: string[],
+): Promise<Array<{ path: string; title: string | null; body: string }>> {
+  if (paths.length === 0) return [];
+  return query<{ path: string; title: string | null; body: string }>(
+    `SELECT path, title, body FROM wiki_pages WHERE project_id = $1 AND path = ANY($2::text[])`,
+    [projectId, paths],
+  );
+}
+
 type PathRow = { id: string };
 
 /**
  * 同步一页的出链：先删旧 wikilink 边再插新边（页面被改写后旧链接必须失效）。
- * 解析顺序：path 精确匹配 → path + '.md' → title 匹配；都失败则跳过（记 debug 日志）。
- * 返回成功解析出的边数。
+ * 解析顺序：path 精确匹配 → path + '.md' → title 匹配 → frontmatter.aliases 匹配；
+ * 都失败则跳过（记 debug 日志）。返回成功解析出的边数。
  */
 export async function syncLinks(
   client: PoolClient,
@@ -229,6 +385,18 @@ export async function syncLinks(
     if (!row.rows[0]) {
       row = await client.query<PathRow>(
         `SELECT id FROM wiki_pages WHERE project_id = $1 AND lower(title) = lower($2) LIMIT 1`,
+        [projectId, cleaned],
+      );
+    }
+    if (!row.rows[0]) {
+      // 别名匹配：页面把 CPO 这类缩写/其它叫法写进了 frontmatter.aliases，[[CPO]] 应落到该页
+      row = await client.query<PathRow>(
+        `SELECT id FROM wiki_pages
+          WHERE project_id = $1
+            AND jsonb_typeof(frontmatter->'aliases') = 'array'
+            AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(frontmatter->'aliases') AS a
+                         WHERE lower(a) = lower($2))
+          LIMIT 1`,
         [projectId, cleaned],
       );
     }

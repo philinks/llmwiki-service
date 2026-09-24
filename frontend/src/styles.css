@@ -1050,10 +1050,17 @@ a.link-button:hover {
 }
 
 .graph-cluster-label {
-  font-size: 14px;
+  font-size: 12px;
   font-weight: 600;
   fill: var(--muted);
   letter-spacing: 0.5px;
+  /* 白描边底：2779 条连线从字下穿过时，靠这圈底色把字托出来（paint-order 让描边画在字后面） */
+  paint-order: stroke;
+  stroke: var(--panel);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+  /* 簇名画在节点之上，但不可命中：否则它会挡住节点的悬停与点击 */
+  pointer-events: none;
   transition: opacity 0.15s ease;
 }
 
@@ -1064,15 +1071,18 @@ a.link-button:hover {
 .graph-edge {
   stroke: #c7d0da;
   stroke-width: 0.8;
+  /* 线条数量远多于节点，整体压淡；靠 hover 时把相关边提亮来区分 */
+  opacity: 0.35;
 }
 
 .graph-edge.is-active {
   stroke: var(--accent);
   stroke-width: 1.6;
+  opacity: 1;
 }
 
 .graph-edge.is-dim {
-  opacity: 0.12;
+  opacity: 0.08;
 }
 
 .graph-node {
@@ -1081,13 +1091,17 @@ a.link-button:hover {
 
 .graph-node circle {
   stroke: #fff;
-  stroke-width: 1.5;
+  stroke-width: 1;
 }
 
 .graph-node text {
   /* 必须与 GraphPanel.tsx 的 LABEL_FONT 保持一致（标签避让按该字号估算） */
   font-size: 12px;
   fill: var(--muted);
+  paint-order: stroke;
+  stroke: var(--panel);
+  stroke-width: 3px;
+  stroke-linejoin: round;
 }
 
 /* 悬停才冒出来的浮动标签不可命中：否则鼠标扫过时会抢走 hover、并在标签反复出现/消失之间抖动，
@@ -1141,6 +1155,11 @@ a.link-button:hover {
   font-weight: 700;
   fill: var(--accent);
   letter-spacing: 0.8px;
+  paint-order: stroke;
+  stroke: var(--panel);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+  pointer-events: none;
   transition: opacity 0.15s ease;
 }
 

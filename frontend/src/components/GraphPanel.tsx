@@ -26,17 +26,31 @@ const labelOf = (type: string) => TYPE_LABELS[type] ?? type
 
 // 画布用固定边长：SVG 靠 viewBox 等比缩放到可用空间，画布越大文字反而被缩得越小。
 const CANVAS = 1000
-/** 节点半径区间：按被引用次数开方映射（圆面积正比于被引用次数，比线性映射更符合「重要性」直觉）。 */
-const R_MIN = 6
-const R_MAX = 24
+/**
+ * 节点半径区间：按被引用次数开方映射（圆面积正比于被引用次数，比线性映射更符合「重要性」直觉）。
+ * 真实数据 483 节点 / 2779 边，圆一大就只剩线看不清：上限定在 14，
+ * 与力导向的理想间距（约 32）拉开比例，枢纽页靠 3.5 倍半径差仍然一眼可辨。
+ */
+const R_MIN = 4
+const R_MAX = 14
 /** 力导向是 O(n²)：超过这个规模退回「按来源分簇的静态排布」，避免浏览器卡住。 */
 const FORCE_NODE_LIMIT = 600
 /** 簇边界在节点半径之外再外扩的距离，避免虚线穿过节点。 */
 const CLUSTER_PAD = 14
 /** 节点圆之间强制保留的间隙，硬球分离用。 */
-const NODE_GAP = 3
+const NODE_GAP = 6
 /** 归一化时留的边距，给节点标签与簇名用。 */
 const EDGE_PADDING = 70
+/** 画布可用边长（去掉标签边距后的实际排布区域）。 */
+const AVAIL = CANVAS - 2 * EDGE_PADDING
+/**
+ * 单个来源簇能占的半径预算系数：画布面积 ÷ 簇数 × 该系数开方。
+ * 112 个来源簇要在同一张画布上互不重叠，簇大小就必须按「簇数」分预算，
+ * 不能只看簇内节点数（3 个节点也给 59 的半径，簇一多必然糊成一片）。
+ */
+const CLUSTER_BUDGET = 0.9
+/** 常显簇名的簇数上限：来源簇有一百多个，全标名字会盖住整张图，其余靠悬停显示。 */
+const CLUSTER_LABEL_TOP = 20
 /** 节点标签字号（CSS 里的 .graph-node text 必须与它一致，标签避让按此估算） */
 const LABEL_FONT = 12
 /** 单个字符的估算宽度：汉字约等于字号，西文更窄，取 0.95 折中 */
@@ -108,6 +122,8 @@ interface Layout {
   domains: Cluster[]
   /** 常显标签的节点 id（已做互斥避让，保证不互相压住） */
   labeledIds: Set<string>
+  /** 常显簇名的簇 key（同样做了互斥避让，其余簇名靠悬停显示） */
+  clusterLabelIds: Set<string>
   /** 常显标签的包围盒，悬停标签避让时直接复用，免得重算 */
   labelBoxes: Box[]
 }
@@ -307,7 +323,7 @@ function relax(placed: Placed[], edges: GraphData['edges'], ids: Set<string>): v
 
 /** 硬球分离：把仍然压在一起的圆推开。力导向的斥力只保证「平均间距」，不保证不重叠。 */
 function separate(placed: Placed[]): void {
-  const iterations = placed.length > 300 ? 20 : 60
+  const iterations = placed.length > 300 ? 40 : 80
   for (let step = 0; step < iterations; step += 1) {
     let moved = 0
     for (let i = 0; i < placed.length; i += 1) {
@@ -353,8 +369,7 @@ function fit(placed: Placed[]): void {
   }
   if (!Number.isFinite(minX) || !Number.isFinite(maxX)) return
 
-  const avail = CANVAS - 2 * EDGE_PADDING
-  const scale = Math.min(1, avail / Math.max(1, maxX - minX), avail / Math.max(1, maxY - minY))
+  const scale = Math.min(1, AVAIL / Math.max(1, maxX - minX), AVAIL / Math.max(1, maxY - minY))
   const cx = (minX + maxX) / 2
   const cy = (minY + maxY) / 2
   for (const p of placed) {
@@ -408,10 +423,14 @@ function labelHitsNode(placed: Placed[], box: Box, skipId: string): boolean {
 /**
  * 常显标签的挑选：按被引用次数从高到低贪心放置，与已放标签或别的节点圆相撞就跳过。
  * 这样「重要的先显示」，且显示出来的标签互不重叠；其余标签靠悬停邻域显示。
+ * seeds 是已经占好位置的簇名/领域名包围盒，节点标签要一并避开它们。
  */
-function pickLabels(placed: Placed[]): { labeledIds: Set<string>; labelBoxes: Box[] } {
+function pickLabels(
+  placed: Placed[],
+  seeds: Box[] = [],
+): { labeledIds: Set<string>; labelBoxes: Box[] } {
   const keep = new Set<string>()
-  const boxes: Box[] = []
+  const boxes: Box[] = [...seeds]
   const candidates = [...placed].sort(
     (a, b) => b.indegree - a.indegree || a.node.id.localeCompare(b.node.id),
   )
@@ -423,6 +442,37 @@ function pickLabels(placed: Placed[]): { labeledIds: Set<string>; labelBoxes: Bo
     keep.add(item.node.id)
   }
   return { labeledIds: keep, labelBoxes: boxes }
+}
+
+/**
+ * 常显簇名的挑选：只显示最大的若干个（其余靠悬停），并做一次垂直避让。
+ * 簇名默认贴在各自凸包顶点上方，相邻簇的顶点往往只差十几个像素，
+ * 不避让就会叠成一坨；撞上已放簇名时逐次上移，实在放不下就交给悬停显示。
+ */
+function pickClusterLabels(clusters: Cluster[], limit: number): { ids: Set<string>; boxes: Box[] } {
+  const ids = new Set<string>()
+  const boxes: Box[] = []
+  for (const cluster of clusters) {
+    if (ids.size >= limit) break
+    const text = `${cluster.label}（${cluster.size}）`
+    const half = (text.length * LABEL_CHAR_W + 6) / 2
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const y = cluster.labelY - attempt * (LABEL_FONT + 4)
+      if (y - LABEL_FONT < 4) break
+      const box: Box = {
+        x1: cluster.labelX - half,
+        x2: cluster.labelX + half,
+        y1: y - LABEL_FONT,
+        y2: y + LABEL_FONT * 0.3,
+      }
+      if (boxes.some((other) => boxesOverlap(other, box, 3))) continue
+      boxes.push(box)
+      cluster.labelY = y
+      ids.add(cluster.key)
+      break
+    }
+  }
+  return { ids, boxes }
 }
 
 /** 每个来源簇的凸包边界与簇名位置。 */
@@ -581,21 +631,27 @@ function buildLayout(nodes: GraphNode[], edges: GraphData['edges']): Layout {
     const ordered = [...groups.entries()].sort(
       (a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]),
     )
-    // 领域内各来源簇绕领域中心排一圈；单领域时沿用原来更大的半径，保持原布局观感
-    const innerRing = multiDomain
-      ? Math.min(CANVAS * 0.12, 26 * Math.sqrt(domainNodes.length))
-      : ordered.length === 1
-        ? 0
-        : CANVAS * (ordered.length === 2 ? 0.2 : 0.3)
+    // 簇心排布：按「簇数」分面积预算，再用金角螺旋铺满领域圆盘。
+    // 早期实现把簇心放在固定半径的圆环上、簇半径只看簇内节点数，112 个来源簇相邻间距仅 17，
+    // 而簇半径却有 59~76，必然大面积重叠；改成按簇数分预算后簇与簇才真正互不侵入。
+    const budgetR =
+      Math.sqrt((AVAIL * AVAIL) / (Math.PI * Math.max(1, ordered.length))) * CLUSTER_BUDGET
+    const discCap = multiDomain ? CANVAS * 0.13 : CANVAS / 2 - EDGE_PADDING
+    const discR = Math.min(discCap, budgetR * Math.sqrt(ordered.length) * 1.35)
+    const phase = hash01(`cluster:${domain}`) * Math.PI * 2
 
     ordered.forEach(([sourceKey, members], groupIndex) => {
-      const angle = (2 * Math.PI * groupIndex) / ordered.length - Math.PI / 2
-      const gx = cx + innerRing * Math.cos(angle)
-      const gy = cy + innerRing * Math.sin(angle)
+      // 半径按 √(i/N) 取：面积上均匀铺满圆盘，不会像等角度圆环那样在边缘挤成一圈
+      const rr = ordered.length === 1 ? 0 : discR * Math.sqrt(groupIndex / (ordered.length - 1))
+      const angle = groupIndex * 2.39996 + phase
+      const gx = cx + rr * Math.cos(angle)
+      const gy = cy + rr * Math.sin(angle)
       // 簇内用金角螺旋铺开（被引用多的排在中心），起始角由簇 key 决定，保证确定性
-      const spread = multiDomain
+      const baseSpread = multiDomain
         ? Math.min(CANVAS * 0.09, 22 * Math.sqrt(members.length))
         : Math.min(CANVAS * 0.17, 34 * Math.sqrt(members.length))
+      // 簇内铺开半径不得超过该簇的面积预算，否则簇间仍会互相压住
+      const spread = Math.min(baseSpread, budgetR)
       const sorted = [...members].sort(
         (a, b) => (indegree.get(b.id) ?? 0) - (indegree.get(a.id) ?? 0) || a.id.localeCompare(b.id),
       )
@@ -623,11 +679,17 @@ function buildLayout(nodes: GraphNode[], edges: GraphData['edges']): Layout {
   separate(placed)
   fit(placed)
 
+  const clusters = buildClusters(placed)
+  const domains = buildDomainClusters(placed)
+  // 先定簇名位置，再让节点标签避开它们：簇名是「这块区域是什么」的锚点，优先保住
+  const clusterLabels = pickClusterLabels(clusters, CLUSTER_LABEL_TOP)
+
   return {
     placed,
-    clusters: buildClusters(placed),
-    domains: buildDomainClusters(placed),
-    ...pickLabels(placed),
+    clusters,
+    domains,
+    clusterLabelIds: clusterLabels.ids,
+    ...pickLabels(placed, clusterLabels.boxes),
   }
 }
 
@@ -904,31 +966,6 @@ export function GraphCanvas({
             )
           })}
 
-          {layout.clusters.map((cluster) => (
-            <text
-              key={`hull-label-${cluster.key}`}
-              className={`graph-cluster-label${clusterTone(cluster.key)}`}
-              x={cluster.labelX}
-              y={cluster.labelY}
-              textAnchor="middle"
-            >
-              {cluster.label}（{cluster.size}）
-            </text>
-          ))}
-
-          {/* 领域名画在来源簇名之后，字号更大、压在最上层，作为「这是哪个知识领域」的锚点 */}
-          {layout.domains.map((cluster) => (
-            <text
-              key={`domain-label-${cluster.key}`}
-              className={`graph-domain-label${domainTone(cluster.key)}`}
-              x={cluster.labelX}
-              y={cluster.labelY}
-              textAnchor="middle"
-            >
-              {cluster.label}（{cluster.size}）
-            </text>
-          ))}
-
           {/* 每个节点一个 <g>：标签与圆点同组，鼠标在两者之间移动不会触发
               mouseleave/mouseenter 抖动；组内先画标签后画圆点，圆点永远压在标签上方 */}
           {layout.placed.map(({ node, x, y, r }) => (
@@ -970,6 +1007,39 @@ export function GraphCanvas({
               )}
               <circle cx={x} cy={y} r={r} fill={colorOf(node.type)} />
             </g>
+          ))}
+
+          {/* 簇名与领域名画在节点之后（压在最上层）：节点圆的白色描边会把压在它下面的文字切碎，
+              所以标签必须最后画，靠 CSS 的 paint-order: stroke 白描边底保证「文字盖圆点」时依然清晰；
+              同时 CSS 里把 pointer-events 设为 none，避免标签抢走节点的悬停与点击。 */}
+          {layout.clusters.map((cluster) => {
+            // 常显的簇名已经做过互斥避让；其余簇（112 个来源簇里的大多数）靠悬停时临时显示
+            if (!layout.clusterLabelIds.has(cluster.key) && clusterTone(cluster.key) !== ' is-active')
+              return null
+            return (
+              <text
+                key={`hull-label-${cluster.key}`}
+                className={`graph-cluster-label${clusterTone(cluster.key)}`}
+                x={cluster.labelX}
+                y={cluster.labelY}
+                textAnchor="middle"
+              >
+                {cluster.label}（{cluster.size}）
+              </text>
+            )
+          })}
+
+          {/* 领域名压在最上层，字号更大，作为「这是哪个知识领域」的锚点 */}
+          {layout.domains.map((cluster) => (
+            <text
+              key={`domain-label-${cluster.key}`}
+              className={`graph-domain-label${domainTone(cluster.key)}`}
+              x={cluster.labelX}
+              y={cluster.labelY}
+              textAnchor="middle"
+            >
+              {cluster.label}（{cluster.size}）
+            </text>
           ))}
         </g>
       </svg>

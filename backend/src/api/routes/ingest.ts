@@ -421,13 +421,16 @@ ingestRouter.get('/jobs', async (req, res, next) => {
     const projectId = await requireProjectId(asString(req.query.project), res);
     if (!projectId) return;
 
+    // running 必须置顶：worker 是「最旧优先」claim（见 worker/queue.ts 的 CLAIM_SQL），
+    // 而这里只取最新 limit 条 —— 两者方向相反时，唯一在跑的任务（最旧的那个）
+    // 会被一堆更新的 pending 挤出窗口，界面看起来就变成「全是排队中」。
     const rows = await query<JobListRow>(
       `SELECT j.id, j.source_id, j.state, j.retries, j.progress, j.message, j.error,
               s.path AS source_path, j.updated_at
          FROM ingest_jobs j
          JOIN sources s ON s.id = j.source_id
         WHERE s.project_id = $1
-        ORDER BY j.created_at DESC
+        ORDER BY (j.state = 'running') DESC, j.created_at DESC
         LIMIT $2`,
       [projectId, limit],
     );

@@ -1,4 +1,5 @@
 import type { ChatMessage } from '../llm';
+import { MAX_PAGE_CANDIDATES, type PageCandidate, type SuggestedPage } from './pageIdentity';
 
 /**
  * 两步 CoT 的提示词（设计文档 §4.2）：
@@ -6,6 +7,9 @@ import type { ChatMessage } from '../llm';
  *   第 2 步 generate —— 按 `---BEGIN FILE: <path>---` 协议输出多页 Markdown。
  * 之所以拆两步：一步直出容易「边想边写」导致长文被截断且无法复用既有页；
  * 先分析再生成，可把分析结果与实际页面路径固定下来，也便于失败时只重试一步。
+ *
+ * 「同一主题只应有一页」这条约束贯穿两步：两步都注入同一份候选页清单（含摘要/别名/入链），
+ * 第 1 步据此判定每条建议页是新建还是复用，第 2 步据此改写既有页 —— 见 pageIdentity.ts。
  */
 
 export interface AnalysisEntity {
@@ -17,12 +21,6 @@ export interface AnalysisRelation {
   from: string;
   to: string;
   kind: string;
-}
-
-export interface SuggestedPage {
-  path: string;
-  type: string;
-  title: string;
 }
 
 /** 从文档里抽出的候选插图（只给 LLM 元数据：它看不到图片内容）。 */
@@ -69,6 +67,29 @@ function candidateImageLines(images: CandidateImage[]): string {
     .join('\n');
 }
 
+/**
+ * 已有页面清单：让 LLM 判「本文的主题是不是已经有页了」。
+ * 摘要（excerpt）比标题更能说明这页讲什么，别名则承接 CPO 这类缩写叫法，两者缺一不可。
+ */
+function candidateLines(candidates: PageCandidate[]): string {
+  if (candidates.length === 0) return '（当前 wiki 为空，可自由建页）';
+  const listed = candidates.slice(0, MAX_PAGE_CANDIDATES);
+  const lines = listed.map((p) => {
+    const meta = [
+      p.type ? `类型：${p.type}` : '',
+      p.title ? `标题：${p.title}` : '',
+      p.aliases.length > 0 ? `别名：${p.aliases.join('、')}` : '',
+      p.inlinks > 0 ? `入链 ${p.inlinks}` : '',
+    ].filter((s) => s !== '');
+    const head = `- ${p.path}（${meta.join('；')}）`;
+    return p.excerpt ? `${head}\n  摘要：${p.excerpt}` : head;
+  });
+  if (candidates.length > listed.length) {
+    lines.push(`（清单已截断，仅列出最重要的 ${listed.length} 页，共 ${candidates.length} 页）`);
+  }
+  return lines.join('\n');
+}
+
 /** 注入 purpose/schema 作为「规则层」上下文，限定 LLM 的页面类型与字段写法。 */
 function guidanceBlock(purpose: string, schema: string): string {
   return [
@@ -82,7 +103,7 @@ function guidanceBlock(purpose: string, schema: string): string {
 
 export function buildAnalyzePrompt(
   docText: string,
-  opts: { purpose: string; schema: string; images: CandidateImage[] },
+  opts: { purpose: string; schema: string; images: CandidateImage[]; candidates: PageCandidate[] },
 ): ChatMessage[] {
   const system = [
     '你是「LLM Wiki」知识库编译器的分析阶段。你的任务不是写 wiki 页，而是先读懂原始文档，产出结构化分析，供下一步生成页面时复用。',
@@ -100,16 +121,27 @@ export function buildAnalyzePrompt(
     '  "entities": [{ "name": "实体名", "type": "entity" }],',
     '  "relations": [{ "from": "实体A", "to": "实体B", "kind": "关系类型（如 属于/依赖/对比）" }],',
     '  "contradictions": ["与常识或文档内部自相矛盾之处，无则空数组"],',
-    '  "suggested_pages": [{ "path": "entities/实体名.md", "type": "entity", "title": "实体名" }],',
+    '  "suggested_pages": [',
+    '    { "action": "existing", "path": "concepts/已有页面的确切路径.md", "type": "concept", "title": "页面标题" },',
+    '    { "action": "new", "path": "concepts/新页面.md", "type": "concept", "title": "页面标题" }',
+    '  ],',
     '  "images": [{ "id": 1, "for_page": "concepts/xxx.md", "caption": "图注" }]',
     '}',
     '',
+    '【已有 wiki 页面清单（判断「本文的主题是不是已经有页了」的唯一依据）】',
+    candidateLines(opts.candidates),
+    '',
     '要求：',
     '1. 只输出 JSON 对象本身，第一个字符必须是 {，最后一个字符必须是 }。',
-    '2. suggested_pages[].path 必须是相对 wiki 根目录的路径，形如 entities/xxx.md、concepts/xxx.md、sources/xxx.md；'
-      + '不得使用绝对路径，不得包含 ".."。',
-    '3. path 的文件名用页面主题命名（可用中文），不要包含空格与特殊字符之外的杂项。',
-    '4. 页面数量控制在 1~8 个，只对真正值得独立成页的实体/概念建页；纯细节不要建页。',
+    '2. suggested_pages 的每一条都必须带 action，且必须先拿「摘要」去比对上面的清单：',
+    '   - action="existing"：本文讲到的这个主题清单里已经有页了（标题/别名/摘要任一命中即可，',
+    '     同一个东西的不同叫法算同一页，如 CPO / 共封装光学 / co-packaged optics）。',
+    '     path 必须逐字照抄清单里的路径 —— 你是在往这页补充本文内容，不是在新建页。',
+    '   - action="new"：清单里确实没有对应主题的页，才允许新建，path 按 schema 的命名约定拟定。',
+    '3. 一个主题只能出现一条 suggested_pages，绝不要为清单里已有的主题再给一条 new。',
+    '4. path 必须是相对 wiki 根目录的路径，形如 entities/xxx.md、concepts/xxx.md、sources/xxx.md；'
+      + '不得使用绝对路径，不得包含 ".."。文件名用小写英文或中文原名，不要靠大小写区分同名页。',
+    '5. 页面数量控制在 1~8 个，只对真正值得独立成页的实体/概念建页；纯细节不要建页。',
     '',
     '【候选插图】',
     '这些图是从文档里抽出的、已过滤掉图标与水印的候选插图。你无法查看图片内容，'
@@ -119,14 +151,14 @@ export function buildAnalyzePrompt(
     candidateImageLines(opts.images),
     '',
     '对候选插图逐一判断：',
-    '5. 只保留确实承载信息的图（结构图、示意图、曲线、参数表截图等）；判断不出用途、'
+    '6. 只保留确实承载信息的图（结构图、示意图、曲线、参数表截图等）；判断不出用途、'
       + '或与任何一页都无关的，不要输出。',
-    '6. for_page 必须是上面 suggested_pages 里出现过的 path（这张图应挂到哪一页）。',
-    '7. caption 用中文，写成「该页主题 + 位置」这类中性描述：有页码时写成'
+    '7. for_page 必须是上面 suggested_pages 里出现过的 path（这张图应挂到哪一页）。',
+    '8. caption 用中文，写成「该页主题 + 位置」这类中性描述：有页码时写成'
       + '「光模块接口速率一览（原文第 12 页）」，页码为 0 时写成「光模块接口速率一览（原文配图）」，'
       + '不要编造页码。不要描述你在图里看到的东西——你看不到图，'
       + '臆造图里细节会让读者误以为图注来自图片本身。',
-    '8. 没有候选插图时输出 "images": []。',
+    '9. 没有候选插图时输出 "images": []。',
     '',
     '=== 原始文档开始 ===',
     docText,
@@ -159,23 +191,32 @@ function placedImageLines(images: PlacedImage[]): string {
     .join('\n');
 }
 
+/** 改写既有页时注入的现有正文上限（按页），避免个别超长页把提示词预算吃光。 */
+const MAX_EXISTING_BODY_CHARS = 8000;
+
+/**
+ * 待改写页的现有全文。只给摘要的话，LLM 会「看不见旧内容」而把整页覆盖成只剩本文的信息
+ * （旧来源的素材随之丢失）—— 这是重复 ingest 后页面内容反复缩水的原因。
+ */
+function existingBodyLines(pages: Array<{ path: string; title: string | null; body: string }>): string {
+  if (pages.length === 0) return '（本次没有需要改写的既有页）';
+  return pages
+    .map((p) => {
+      const body = p.body.length > MAX_EXISTING_BODY_CHARS
+        ? `${p.body.slice(0, MAX_EXISTING_BODY_CHARS)}\n……（该页过长，此处截断，改写时保留你看到的部分）`
+        : p.body;
+      return `--- 页面 ${p.path}${p.title ? `（标题：${p.title}）` : ''} 现有正文开始 ---\n${body}\n--- 现有正文结束 ---`;
+    })
+    .join('\n\n');
+}
+
 export function buildGeneratePrompt(
   docText: string,
   analysis: Analysis,
-  existingPages: Array<{ path: string; title: string | null }>,
+  candidates: PageCandidate[],
+  existingBodies: Array<{ path: string; title: string | null; body: string }> = [],
   images: PlacedImage[] = [],
 ): ChatMessage[] {
-  // 已有页面清单的作用：让 LLM 复用/链接既有页，而不是每次 ingest 都重复建同名页
-  const MAX_LISTED = 300;
-  const listed = existingPages.slice(0, MAX_LISTED);
-  const listLines =
-    listed.length === 0
-      ? '（当前 wiki 为空，可自由建页）'
-      : listed.map((p) => `- ${p.path}${p.title ? `（标题：${p.title}）` : ''}`).join('\n')
-        + (existingPages.length > listed.length
-          ? `\n（列表已截断，共 ${existingPages.length} 页）`
-          : '');
-
   const system = [
     '你是「LLM Wiki」知识库编译器。你的任务是根据分析结果，生成或更新 wiki 的 Markdown 页面。',
     '输出必须是「文件块」序列，格式严格如下（每页一个块，块之间不要写任何其它文字）：',
@@ -184,6 +225,7 @@ export function buildGeneratePrompt(
     '---',
     'type: <页面类型>',
     'title: "<页面标题>"',
+    'aliases: [别名1, 别名2]',
     'tags: [tag1, tag2]',
     'source: <原始来源路径>',
     '---',
@@ -194,22 +236,31 @@ export function buildGeneratePrompt(
   ].join('\n');
 
   const user = [
-    '【已有 wiki 页面（必须优先复用/链接这些页面，不要重复建同名页）】',
-    listLines,
+    '【已有 wiki 页面清单（判重与互链用）】',
+    candidateLines(candidates),
     '',
     '【本来源的结构化分析（第 1 步 CoT 结果）】',
     JSON.stringify(analysis, null, 2),
     '',
+    '【待改写页的现有正文（对应 analysis.suggested_pages 里 action=existing 的页面）】',
+    existingBodyLines(existingBodies),
+    '',
     '【输出要求】',
-    '1. 每个页面一个文件块，路径必须是相对 wiki 根目录的路径（如 concepts/持久化知识库.md），'
-      + '不得使用绝对路径，不得包含 ".."。',
-    '2. 每页正文必须以 YAML frontmatter 开头，至少包含 type / title / tags / source 四个字段。',
-    '3. 正文用 [[path]] 或 [[页面标题]] 互链；指向上面「已有页面」时，路径必须与既有路径完全一致。',
-    '4. 与既有页面内容矛盾之处，用 `> [!warning] 冲突` 引用块在正文中指出冲突双方，交由人工审核。',
-    '5. 正文里不要出现 ---END FILE--- 字样（除非它出现在 ``` 代码围栏内部）；'
+    '1. 只输出「本来源的结构化分析」里 suggested_pages 列出的页面，一个不多一个不少：',
+    '   action=existing 的页面必须用它给出的 path 原样输出（那是在改写既有页）；',
+    '   action=new 的页面用拟定路径，且不得与上面「已有页面」中任何一页讲同一个主题。',
+    '   绝不要因为「想换个更细的标题」而另建一页 —— 同名主题的细化内容写进既有页的对应小节。',
+    '2. 每页正文必须以 YAML frontmatter 开头，至少包含 type / title / tags / source 四个字段；'
+      + '同一主题的其它叫法（英文缩写/别称/型号写法）写进 aliases 数组，'
+      + '这样 [[CPO]] 这类链接与检索才能落到这页。',
+    '3. action=existing 的页面：上面给了它的现有正文，改写时必须保留其中仍然正确的信息'
+      + '（尤其旧来源的素材），把本文的新内容融入对应小节，不要推倒重来、不要只留本文的部分。',
+    '4. 正文用 [[path]] 或 [[页面标题]] 互链；指向「已有页面」时，路径必须与清单里的路径完全一致。',
+    '5. 与既有页面内容矛盾之处，用 `> [!warning] 冲突` 引用块在正文中指出冲突双方，交由人工审核。',
+    '6. 正文里不要出现 ---END FILE--- 字样（除非它出现在 ``` 代码围栏内部）；'
       + '否则会被当成块结束标记，导致页面被截断。',
-    '6. 只输出文件块，不要输出任何块外说明、问候或总结。',
-    '7. 下面列出的插图必须被插入：图片路径逐字照抄，不得改写、不得编造清单之外的图片路径；'
+    '7. 只输出文件块，不要输出任何块外说明、问候或总结。',
+    '8. 下面列出的插图必须被插入：图片路径逐字照抄，不得改写、不得编造清单之外的图片路径；'
       + '图片单独成行、前后各留一个空行，同一张图只插入一次。',
     '',
     '【本来源的插图】',
@@ -279,8 +330,17 @@ export function parseAnalysisJson(text: string): Analysis {
       .map((p) => {
         const r = record(p);
         if (!r) return null;
-        const path = typeof r.path === 'string' ? r.path : '';
-        return path ? { path, type: String(r.type ?? 'concept'), title: String(r.title ?? '') } : null;
+        // 兼容两种写法：{ action, path } 与 { existing: "<既有路径>" }（后者只可能是复用）
+        const existing = typeof r.existing === 'string' ? r.existing.trim() : '';
+        const path = typeof r.path === 'string' ? r.path.trim() : existing;
+        if (!path) return null;
+        const action = existing !== '' || r.action === 'existing' ? 'existing' : 'new';
+        return {
+          path,
+          type: String(r.type ?? 'concept'),
+          title: String(r.title ?? ''),
+          action,
+        } satisfies SuggestedPage;
       })
       .filter((p): p is SuggestedPage => p !== null),
     // 图片归属：id 必须是正整数（后面要拿它回查候选清单），for_page / caption 缺失则丢弃该条
