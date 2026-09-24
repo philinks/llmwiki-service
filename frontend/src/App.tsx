@@ -58,6 +58,10 @@ export default function App() {
   const [page, setPage] = useState<PageContent | null>(null)
   const [pageLoading, setPageLoading] = useState(false)
   const [pageError, setPageError] = useState<string | null>(null)
+  /** 浏览历史栈：每跳一页把「离开的那页」压进来，返回按钮弹出栈顶回退（不含当前页）。 */
+  const [history, setHistory] = useState<Array<{ path: string; project: string | null }>>([])
+  /** 当前页的 path/project 镜像：openPage 需要读「上一页是谁」，但不能依赖 state 闭包（会读到旧值）。 */
+  const currentRef = useRef<{ path: string; project: string | null } | null>(null)
   const seqRef = useRef(0)
 
   useEffect(() => subscribeMock(setMockMode), [])
@@ -129,41 +133,62 @@ export default function App() {
     setPageProject(null)
     setPage(null)
     setPageError(null)
+    // 历史里的页面都属于旧领域，留着会跳到别的领域去，一并清空
+    setHistory([])
+    currentRef.current = null
+  }, [])
+
+  /** 真正加载一页（不碰历史栈）：openPage 与 goBack 共用。 */
+  const loadPage = useCallback(async (path: string, target: string | null) => {
+    setCenterView('page')
+    setSelectedPath(path)
+    setPageProject(target)
+    setPageError(null)
+
+    if (!target) {
+      setPage(null)
+      setPageLoading(false)
+      setPageError('「全部领域」下无法确定要打开哪一页：请先在右上角选择一个具体领域')
+      return
+    }
+
+    setPageLoading(true)
+    seqRef.current += 1
+    const seq = seqRef.current
+    try {
+      const content = await getPageContent(target, path)
+      if (seqRef.current !== seq) return
+      setPage(content)
+    } catch (err) {
+      if (seqRef.current !== seq) return
+      setPage(null)
+      setPageError(errMessage(err))
+    } finally {
+      if (seqRef.current === seq) setPageLoading(false)
+    }
   }, [])
 
   const openPage = useCallback(
-    async (path: string, projectName?: string | null) => {
+    (path: string, projectName?: string | null) => {
       // 页面一定属于某个具体领域：跨领域视图下来源会带上自己的领域名
       const target = projectName ?? (project === ALL_PROJECTS ? '' : project)
-      setCenterView('page')
-      setSelectedPath(path)
-      setPageProject(target || null)
-      setPageError(null)
-
-      if (!target) {
-        setPage(null)
-        setPageLoading(false)
-        setPageError('「全部领域」下无法确定要打开哪一页：请先在右上角选择一个具体领域')
-        return
-      }
-
-      setPageLoading(true)
-      seqRef.current += 1
-      const seq = seqRef.current
-      try {
-        const content = await getPageContent(target, path)
-        if (seqRef.current !== seq) return
-        setPage(content)
-      } catch (err) {
-        if (seqRef.current !== seq) return
-        setPage(null)
-        setPageError(errMessage(err))
-      } finally {
-        if (seqRef.current === seq) setPageLoading(false)
-      }
+      const prev = currentRef.current
+      // 只在「真的换了一页」时入栈：重复点同一页不该污染历史
+      if (prev && prev.path !== path) setHistory((stack) => [...stack, prev])
+      currentRef.current = { path, project: target || null }
+      void loadPage(path, target || null)
     },
-    [project],
+    [project, loadPage],
   )
+
+  /** 返回上一页：直接加载历史栈顶，不走 openPage（否则又会被压回栈里）。 */
+  const goBack = useCallback(() => {
+    const last = history[history.length - 1]
+    if (!last) return
+    setHistory(history.slice(0, -1))
+    currentRef.current = { path: last.path, project: last.project }
+    void loadPage(last.path, last.project)
+  }, [history, loadPage])
 
   const selectTab = (key: LeftTab) => {
     setTab(key)
@@ -296,6 +321,9 @@ export default function App() {
               projectName={pageProject}
               // 页面内的互链留在本页所属领域内跳转：跨领域视图下页面列表混着多个领域
               onOpen={(path) => openPage(path, pageProject)}
+              // 只有从别的页面跳过来才给得出「上一页」，直接进第一页时没有返回入口
+              backPath={history.length > 0 ? history[history.length - 1].path : null}
+              onBack={goBack}
             />
           )}
         </section>

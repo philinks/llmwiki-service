@@ -11,6 +11,9 @@ interface PageViewProps {
   /** 当前页所属领域；跨领域视图下用于正文互链的解析与跳转，以及页头标注 */
   projectName?: string | null
   onOpen: (path: string, projectName?: string | null) => void
+  /** 上一页的路径；为 null 表示没有可回退的历史（返回按钮不显示） */
+  backPath?: string | null
+  onBack?: () => void
 }
 
 /**
@@ -39,6 +42,8 @@ export default function PageView({
   error,
   projectName = null,
   onOpen,
+  backPath = null,
+  onBack,
 }: PageViewProps) {
   // 正文是 Markdown（内容 = 整页减去 frontmatter），渲染前去掉与页头重复的首行标题；
   // 互链解析与排版交给 WikiMarkdown（与对话栏共用同一套）
@@ -52,9 +57,18 @@ export default function PageView({
   if (!page) return <p className="empty">从左侧知识树或搜索结果中选择一个页面。</p>
 
   const frontmatter = Object.entries(page.frontmatter ?? {})
+  // 上一页的标题优先从页面清单里取；跨领域或清单未加载时回落到路径，至少让用户知道会退到哪
+  const backTitle = backPath
+    ? pages.find((item) => item.path === backPath)?.title || backPath
+    : null
 
   return (
     <article className="page-view">
+      {backTitle && onBack && (
+        <button type="button" className="link-button back-link" onClick={onBack}>
+          ← 返回 {backTitle}
+        </button>
+      )}
       <header className="page-header">
         <h1>{page.title || page.path}</h1>
         <div className="page-meta">
