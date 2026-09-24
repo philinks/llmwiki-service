@@ -1,0 +1,80 @@
+# 周期性互链修复：把正文里指向不存在页面的 [[悬空链接]] 收敛掉
+# （写法差异→改写成规范 path；同义不同名→LLM 归并到既有页；库中确实没有的高频目标→建 stub 页；
+#   长尾→去掉 [[ ]] 降级为纯文本），详见 backend/src/worker/repair-links.ts。
+#
+# 排在 graph-rebuild（03:00）之后，避免两个任务同时改写 wiki 目录；
+# 队列非空时脚本会自行跳过本轮（不报错），因此与 ingest worker 并发也是安全的。
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: repair-links
+  labels:
+    app.kubernetes.io/name: llmwiki-links
+    app.kubernetes.io/component: maintenance
+spec:
+  schedule: "30 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      # 含 LLM 归并调用，给足时间；超时后由 k8s 终止，下一轮照常跑
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: llmwiki-links
+        spec:
+          restartPolicy: Never
+          imagePullSecrets:
+            - name: harbor-registry-https
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            fsGroup: 1000
+          containers:
+            - name: repair-links
+              image: 192.168.2.78:30443/llmwiki/backend:0.1.0
+              # 必须 Always：复用同一 tag 反复覆盖推送时，节点缓存会导致新旧内容不一致，详见 40-frontend.yaml
+              imagePullPolicy: Always
+              command: ["node", "dist/worker/repair-links.js", "--all", "--apply"]
+              env:
+                - name: NODE_ENV
+                  value: production
+                - name: CONFIG_DIR
+                  value: /etc/llmwiki
+                - name: DB_DSN
+                  valueFrom:
+                    secretKeyRef:
+                      name: llmwiki-secret
+                      key: DB_DSN
+                - name: LLM_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: llmwiki-secret
+                      key: LLM_API_KEY
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                - name: config
+                  mountPath: /etc/llmwiki
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+              resources:
+                requests:
+                  cpu: 200m
+                  memory: 256Mi
+                limits:
+                  cpu: "1"
+                  memory: 1Gi
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: llmwiki-data
+            - name: config
+              configMap:
+                name: llmwiki-config
+            - name: tmp
+              emptyDir: {}

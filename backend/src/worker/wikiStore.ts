@@ -354,7 +354,8 @@ type PathRow = { id: string };
 
 /**
  * 同步一页的出链：先删旧 wikilink 边再插新边（页面被改写后旧链接必须失效）。
- * 解析顺序：path 精确匹配 → path + '.md' → title 匹配 → frontmatter.aliases 匹配；
+ * 解析顺序（与前端 WikiMarkdown.resolveLink 保持一致，避免「后端能解析、前端显示灰」）：
+ *   path 精确 → path + '.md' → path 去 '.md' → title → 文件名主干（含去 '.md'）→ frontmatter.aliases；
  * 都失败则跳过（记 debug 日志）。返回成功解析出的边数。
  */
 export async function syncLinks(
@@ -369,8 +370,11 @@ export async function syncLinks(
 
   const resolved = new Set<string>();
   for (const target of targets) {
-    const cleaned = target.trim().replace(/^\.\//, '').replace(/\\/g, '/');
+    // 去掉 ./ 前缀、反斜杠与 #锚点（[[页面#小节]] 与前端 resolveLink 同口径）
+    const cleaned = target.trim().replace(/^\.\//, '').replace(/\\/g, '/').split('#')[0]?.trim() ?? '';
     if (!cleaned) continue;
+    // 不带扩展名的写法：[[concepts/CPO]] 与 [[concepts/CPO.md]] 视为同一个目标
+    const stem = cleaned.replace(/\.md$/i, '');
 
     let row = await client.query<PathRow>(
       `SELECT id FROM wiki_pages WHERE project_id = $1 AND path = $2 LIMIT 1`,
@@ -382,10 +386,27 @@ export async function syncLinks(
         [projectId, `${cleaned}.md`],
       );
     }
+    if (!row.rows[0] && stem !== cleaned) {
+      // 目标写了 .md 而库里路径没带：[[entities/ODCC.md]] → entities/ODCC
+      row = await client.query<PathRow>(
+        `SELECT id FROM wiki_pages WHERE project_id = $1 AND path = $2 LIMIT 1`,
+        [projectId, stem],
+      );
+    }
     if (!row.rows[0]) {
       row = await client.query<PathRow>(
         `SELECT id FROM wiki_pages WHERE project_id = $1 AND lower(title) = lower($2) LIMIT 1`,
         [projectId, cleaned],
+      );
+    }
+    if (!row.rows[0]) {
+      // 文件名主干匹配（忽略目录、大小写与 .md）：[[PAM4]] 能落到 concepts/PAM4.md
+      row = await client.query<PathRow>(
+        `SELECT id FROM wiki_pages
+          WHERE project_id = $1
+            AND regexp_replace(regexp_replace(lower(path), '^.*/', ''), '\\.md$', '') = lower($2)
+          LIMIT 1`,
+        [projectId, stem],
       );
     }
     if (!row.rows[0]) {
