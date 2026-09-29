@@ -205,16 +205,31 @@ function resolveTarget(target: string, index: ResolveIndex): string | null {
   if (!cleaned) return null;
   const stem = stripMd(cleaned).toLowerCase();
   const lower = cleaned.toLowerCase();
-  return (
+  const direct =
     index.byPath.get(lower) ??
     index.byPath.get(`${lower}.md`) ??
     index.byPath.get(stem) ??
     index.byTitle.get(lower) ??
     index.byBasename.get(stem) ??
     index.byKey.get(normalizePageKey(stem)) ??
-    index.byAlias.get(lower) ??
-    null
-  );
+    index.byAlias.get(lower);
+  if (direct) return direct;
+  // 目标带了目录前缀，但库里其实按标题/主干命名：如正文写 [[concepts/光路交换 (OCS)]]，
+  // 实际页面是 concepts/OCS.md（title 恰为「光路交换 (OCS)」）。此时按整串查不到，
+  // 剥掉目录前缀只留最后一段，再按 title / 文件名主干 / 归一化键试一次。
+  // 命中后由确定性改写把链接写成规范 path，前端口径（只认 path/主干/title）即可解析。
+  if (stem.includes('/')) {
+    const last = stem.split('/').pop() ?? '';
+    if (last) {
+      return (
+        index.byTitle.get(last) ??
+        index.byBasename.get(last) ??
+        index.byKey.get(normalizePageKey(last)) ??
+        null
+      );
+    }
+  }
+  return null;
 }
 
 /**

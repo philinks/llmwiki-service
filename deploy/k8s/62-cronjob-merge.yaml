@@ -22,7 +22,7 @@ spec:
     spec:
       backoffLimit: 1
       # 含两轮 LLM 调用（全量清单配对 + 逐对判定），给足时间；超时后由 k8s 终止，下一轮照常跑
-      activeDeadlineSeconds: 3600
+      activeDeadlineSeconds: 7200
       template:
         metadata:
           labels:
