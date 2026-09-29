@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
-import type { GraphData, GraphNode } from '../api'
+import type { GraphData, GraphEdge, GraphNode } from '../api'
 
 /** 节点类型配色，左栏清单的图例与画布共用。 */
 const TYPE_COLORS: Record<string, string> = {
@@ -693,6 +693,190 @@ function buildLayout(nodes: GraphNode[], edges: GraphData['edges']): Layout {
   }
 }
 
+/**
+ * 把若干条边压成一条 <path> 的 d。
+ * 2779 个 <line> 每个都带 opacity，浏览器要为它们各自建一层透明度合成；
+ * 合并成一条描边路径后，合成层、DOM 节点、重绘成本一起降下来。
+ */
+function edgePathOf(
+  edges: GraphEdge[],
+  positions: Map<string, Placed>,
+  keep?: (edge: GraphEdge) => boolean,
+): string {
+  let d = ''
+  for (const edge of edges) {
+    if (keep && !keep(edge)) continue
+    const from = positions.get(edge.from)
+    const to = positions.get(edge.to)
+    if (!from || !to) continue
+    d += `M${from.x.toFixed(1)} ${from.y.toFixed(1)}L${to.x.toFixed(1)} ${to.y.toFixed(1)}`
+  }
+  return d
+}
+
+interface SceneProps {
+  layout: Layout
+  positions: Map<string, Placed>
+  edges: GraphEdge[]
+  hovered: string | null
+  highlighted: Set<string> | null
+  transientIds: Set<string>
+  /** useState 的 setter，引用天然稳定 */
+  onHover: (id: string | null) => void
+  onOpen: (path: string, projectName?: string | null) => void
+  /** 节点上按下时的客户端坐标：click 与它比对，位移过大说明是拖画布而非点击 */
+  downRef: { current: Point | null }
+}
+
+/**
+ * 画布里除了 transform 之外的一切。
+ * 缩放/平移只改外层 <g> 的 transform，绝不动这些子元素；
+ * 把它们关进 memo 后，每帧只更新一个属性，而不是把 483 个节点、2779 条边重新 reconcile 一遍。
+ * 传入的全是稳定引用（layout/positions/edges 有 useMemo，highlighted/transientIds 只在悬停时变），
+ * 所以缩放期间 memo 必然命中。
+ */
+const GraphScene = memo(function GraphScene({
+  layout,
+  positions,
+  edges,
+  hovered,
+  highlighted,
+  transientIds,
+  onHover,
+  onOpen,
+  downRef,
+}: SceneProps) {
+  const hoveredItem = hovered === null ? null : positions.get(hovered) ?? null
+  const hoveredGroup = hoveredItem?.group ?? null
+  const hoveredDomain = hoveredItem?.domain ?? null
+
+  const tone = (id: string) => (highlighted === null ? '' : highlighted.has(id) ? ' is-active' : ' is-dim')
+  const clusterTone = (key: string) =>
+    hoveredGroup === null ? '' : hoveredGroup === key ? ' is-active' : ' is-dim'
+  // 领域框的 key 带 domain: 前缀，悬停时要按领域而不是来源判断激活
+  const domainTone = (key: string) =>
+    hoveredDomain === null ? '' : key === `domain:${hoveredDomain}` ? ' is-active' : ' is-dim'
+  const showLabel = (id: string) => layout.labeledIds.has(id) || transientIds.has(id)
+  /** 悬停才冒出来的标签不可命中：鼠标扫过时不会被它抢走 hover，也不会压着圆点抢点击 */
+  const isFloatLabel = (id: string) => !layout.labeledIds.has(id) && id !== hovered
+
+  // 悬停时：底图整条淡化，与该节点相连的边另画一条高亮路径压在上面（等价于原来逐条换 class）
+  const baseEdges = useMemo(() => edgePathOf(edges, positions), [edges, positions])
+  const activeEdges = useMemo(
+    () =>
+      hovered === null
+        ? ''
+        : edgePathOf(edges, positions, (edge) => edge.from === hovered || edge.to === hovered),
+    [edges, positions, hovered],
+  )
+
+  return (
+    <>
+      {/* 领域框先画：来源框与节点都压在它上面，两级层次才看得出来 */}
+      {layout.domains.map((cluster) =>
+        cluster.path ? (
+          <path
+            key={`dhull-${cluster.key}`}
+            className={`graph-domain${domainTone(cluster.key)}`}
+            d={cluster.path}
+          />
+        ) : null,
+      )}
+
+      {layout.clusters.map((cluster) =>
+        cluster.path ? (
+          <path
+            key={`hull-${cluster.key}`}
+            className={`graph-cluster${clusterTone(cluster.key)}`}
+            d={cluster.path}
+          />
+        ) : null,
+      )}
+
+      {baseEdges && (
+        <path className={`graph-edge${highlighted === null ? '' : ' is-dim'}`} d={baseEdges} />
+      )}
+      {activeEdges && <path className="graph-edge is-active" d={activeEdges} />}
+
+      {/* 每个节点一个 <g>：标签与圆点同组，鼠标在两者之间移动不会触发
+          mouseleave/mouseenter 抖动；组内先画标签后画圆点，圆点永远压在标签上方 */}
+      {layout.placed.map(({ node, x, y, r }) => (
+        <g
+          key={node.id}
+          className={`graph-node${tone(node.id)}`}
+          role="button"
+          tabIndex={0}
+          onMouseEnter={() => onHover(node.id)}
+          onMouseLeave={() => onHover(null)}
+          onFocus={() => onHover(node.id)}
+          onBlur={() => onHover(null)}
+          onPointerDown={(event) => {
+            if (event.button === 0) downRef.current = { x: event.clientX, y: event.clientY }
+          }}
+          onClick={(event) => {
+            // 按下与抬起之间挪了位置说明是在拖画布，不当作点击
+            const down = downRef.current
+            if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) >= DRAG_THRESHOLD) return
+            onOpen(node.path, node.projectName)
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              onOpen(node.path, node.projectName)
+            }
+          }}
+        >
+          <title>{`${titleOf(node)}（${node.path}）${node.projectName ? ` · ${node.projectName}` : ''}`}</title>
+          {showLabel(node.id) && (
+            <text
+              className={isFloatLabel(node.id) ? 'is-float' : undefined}
+              x={x}
+              y={y - r - 5}
+              textAnchor="middle"
+            >
+              {shorten(titleOf(node), LABEL_MAX)}
+            </text>
+          )}
+          <circle cx={x} cy={y} r={r} fill={colorOf(node.type)} />
+        </g>
+      ))}
+
+      {/* 簇名与领域名画在节点之后（压在最上层）：节点圆的白色描边会把压在它下面的文字切碎，
+          所以标签必须最后画，靠 CSS 的 paint-order: stroke 白描边底保证「文字盖圆点」时依然清晰；
+          同时 CSS 里把 pointer-events 设为 none，避免标签抢走节点的悬停与点击。 */}
+      {layout.clusters.map((cluster) => {
+        // 常显的簇名已经做过互斥避让；其余簇（112 个来源簇里的大多数）靠悬停时临时显示
+        if (!layout.clusterLabelIds.has(cluster.key) && clusterTone(cluster.key) !== ' is-active')
+          return null
+        return (
+          <text
+            key={`hull-label-${cluster.key}`}
+            className={`graph-cluster-label${clusterTone(cluster.key)}`}
+            x={cluster.labelX}
+            y={cluster.labelY}
+            textAnchor="middle"
+          >
+            {cluster.label}（{cluster.size}）
+          </text>
+        )
+      })}
+
+      {/* 领域名压在最上层，字号更大，作为「这是哪个知识领域」的锚点 */}
+      {layout.domains.map((cluster) => (
+        <text
+          key={`domain-label-${cluster.key}`}
+          className={`graph-domain-label${domainTone(cluster.key)}`}
+          x={cluster.labelX}
+          y={cluster.labelY}
+          textAnchor="middle"
+        >
+          {cluster.label}（{cluster.size}）
+        </text>
+      ))}
+    </>
+  )
+})
+
 /** 全幅图谱：节点大小=被引用次数，按「领域 → 来源文档」两级分簇；可拖拽/缩放/全屏，点节点打开页面。 */
 export function GraphCanvas({
   graph,
@@ -731,9 +915,8 @@ export function GraphCanvas({
     return set
   }, [hovered, graph.edges])
 
+  // 只有头部文案用得到；画布内的淡化/高亮判断全在 GraphScene 里按 hovered 现算
   const hoveredItem = hovered === null ? null : positions.get(hovered) ?? null
-  const hoveredGroup = hoveredItem?.group ?? null
-  const hoveredDomain = hoveredItem?.domain ?? null
 
   // 悬停时额外冒出来的邻居标签：依然只放在空白处（不压节点圆、不压已显示的标签）。
   // 否则标签会盖住圆点，而且「鼠标压住标签 → 标签被挤掉 → 又冒出来」来回抖动，点击也点不中。
@@ -775,6 +958,8 @@ export function GraphCanvas({
   const zoomAt = useCallback((anchor: Point, factor: number) => {
     setView((prev) => {
       const k = clamp(prev.k * factor, MIN_ZOOM, MAX_ZOOM)
+      // 已经顶到缩放上下限：原样返回，省掉一次渲染
+      if (k === prev.k) return prev
       const ratio = k / prev.k
       return {
         k,
@@ -851,18 +1036,6 @@ export function GraphCanvas({
     }
   }
 
-  const showLabel = (id: string) => layout.labeledIds.has(id) || transientIds.has(id)
-  /** 悬停才冒出来的标签不可命中：鼠标扫过时不会被它抢走 hover，也不会压着圆点抢点击 */
-  const isFloatLabel = (id: string) => !layout.labeledIds.has(id) && id !== hovered
-  const tone = (id: string) => (highlighted === null ? '' : highlighted.has(id) ? ' is-active' : ' is-dim')
-  const edgeTone = (from: string, to: string) =>
-    highlighted === null ? '' : from === hovered || to === hovered ? ' is-active' : ' is-dim'
-  const clusterTone = (key: string) =>
-    hoveredGroup === null ? '' : hoveredGroup === key ? ' is-active' : ' is-dim'
-  // 领域框的 key 带 domain: 前缀，悬停时要按领域而不是来源判断激活
-  const domainTone = (key: string) =>
-    hoveredDomain === null ? '' : key === `domain:${hoveredDomain}` ? ' is-active' : ' is-dim'
-
   const dense = layout.labeledIds.size < layout.placed.length
   const hint = layout.domains.length > 0 ? '虚线大框=领域、小框=来源文档' : '虚线框=来源文档'
 
@@ -928,119 +1101,19 @@ export function GraphCanvas({
         onPointerCancel={endDrag}
         onPointerLeave={endDrag}
       >
+        {/* 缩放/平移只改这一个 transform：里面那棵由 GraphScene 承担，memo 住了不会跟着重算 */}
         <g transform={`translate(${view.x.toFixed(2)} ${view.y.toFixed(2)}) scale(${view.k.toFixed(4)})`}>
-          {/* 领域框先画：来源框与节点都压在它上面，两级层次才看得出来 */}
-          {layout.domains.map((cluster) =>
-            cluster.path ? (
-              <path
-                key={`dhull-${cluster.key}`}
-                className={`graph-domain${domainTone(cluster.key)}`}
-                d={cluster.path}
-              />
-            ) : null,
-          )}
-
-          {layout.clusters.map((cluster) =>
-            cluster.path ? (
-              <path
-                key={`hull-${cluster.key}`}
-                className={`graph-cluster${clusterTone(cluster.key)}`}
-                d={cluster.path}
-              />
-            ) : null,
-          )}
-
-          {graph.edges.map((edge, index) => {
-            const from = positions.get(edge.from)
-            const to = positions.get(edge.to)
-            if (!from || !to) return null
-            return (
-              <line
-                key={index}
-                className={`graph-edge${edgeTone(edge.from, edge.to)}`}
-                x1={from.x}
-                y1={from.y}
-                x2={to.x}
-                y2={to.y}
-              />
-            )
-          })}
-
-          {/* 每个节点一个 <g>：标签与圆点同组，鼠标在两者之间移动不会触发
-              mouseleave/mouseenter 抖动；组内先画标签后画圆点，圆点永远压在标签上方 */}
-          {layout.placed.map(({ node, x, y, r }) => (
-            <g
-              key={node.id}
-              className={`graph-node${tone(node.id)}`}
-              role="button"
-              tabIndex={0}
-              onMouseEnter={() => setHovered(node.id)}
-              onMouseLeave={() => setHovered(null)}
-              onFocus={() => setHovered(node.id)}
-              onBlur={() => setHovered(null)}
-              onPointerDown={(event) => {
-                if (event.button === 0) downRef.current = { x: event.clientX, y: event.clientY }
-              }}
-              onClick={(event) => {
-                // 按下与抬起之间挪了位置说明是在拖画布，不当作点击
-                const down = downRef.current
-                if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) >= DRAG_THRESHOLD) return
-                onOpen(node.path, node.projectName)
-              }}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' || event.key === ' ') {
-                  event.preventDefault()
-                  onOpen(node.path, node.projectName)
-                }
-              }}
-            >
-              <title>{`${titleOf(node)}（${node.path}）${node.projectName ? ` · ${node.projectName}` : ''}`}</title>
-              {showLabel(node.id) && (
-                <text
-                  className={isFloatLabel(node.id) ? 'is-float' : undefined}
-                  x={x}
-                  y={y - r - 5}
-                  textAnchor="middle"
-                >
-                  {shorten(titleOf(node), LABEL_MAX)}
-                </text>
-              )}
-              <circle cx={x} cy={y} r={r} fill={colorOf(node.type)} />
-            </g>
-          ))}
-
-          {/* 簇名与领域名画在节点之后（压在最上层）：节点圆的白色描边会把压在它下面的文字切碎，
-              所以标签必须最后画，靠 CSS 的 paint-order: stroke 白描边底保证「文字盖圆点」时依然清晰；
-              同时 CSS 里把 pointer-events 设为 none，避免标签抢走节点的悬停与点击。 */}
-          {layout.clusters.map((cluster) => {
-            // 常显的簇名已经做过互斥避让；其余簇（112 个来源簇里的大多数）靠悬停时临时显示
-            if (!layout.clusterLabelIds.has(cluster.key) && clusterTone(cluster.key) !== ' is-active')
-              return null
-            return (
-              <text
-                key={`hull-label-${cluster.key}`}
-                className={`graph-cluster-label${clusterTone(cluster.key)}`}
-                x={cluster.labelX}
-                y={cluster.labelY}
-                textAnchor="middle"
-              >
-                {cluster.label}（{cluster.size}）
-              </text>
-            )
-          })}
-
-          {/* 领域名压在最上层，字号更大，作为「这是哪个知识领域」的锚点 */}
-          {layout.domains.map((cluster) => (
-            <text
-              key={`domain-label-${cluster.key}`}
-              className={`graph-domain-label${domainTone(cluster.key)}`}
-              x={cluster.labelX}
-              y={cluster.labelY}
-              textAnchor="middle"
-            >
-              {cluster.label}（{cluster.size}）
-            </text>
-          ))}
+          <GraphScene
+            layout={layout}
+            positions={positions}
+            edges={graph.edges}
+            hovered={hovered}
+            highlighted={highlighted}
+            transientIds={transientIds}
+            onHover={setHovered}
+            onOpen={onOpen}
+            downRef={downRef}
+          />
         </g>
       </svg>
     </div>

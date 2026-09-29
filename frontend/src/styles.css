@@ -1085,21 +1085,23 @@ a.link-button:hover {
   opacity: 0.18;
 }
 
+/* 全部边合成一条 <path>（见 GraphPanel.tsx 的 edgePathOf）：<path> 默认会被填充成黑色，必须先关掉。
+   淡出改用描边自身带 alpha 的写法，而不是元素级 opacity —— 元素 opacity 会让浏览器为每个图形单独建
+   一层透明度合成，2779 条边就是 2779 层，缩放时最贵的就是这一步。 */
 .graph-edge {
-  stroke: #c7d0da;
+  fill: none;
+  stroke: rgba(199, 208, 218, 0.35);
   stroke-width: 0.8;
-  /* 线条数量远多于节点，整体压淡；靠 hover 时把相关边提亮来区分 */
-  opacity: 0.35;
 }
 
 .graph-edge.is-active {
   stroke: var(--accent);
   stroke-width: 1.6;
-  opacity: 1;
 }
 
+/* 悬停时底图整条淡化：0.08 ÷ 0.35 ≈ 0.23，与原来「每条边 opacity: 0.08」的观感一致 */
 .graph-edge.is-dim {
-  opacity: 0.08;
+  opacity: 0.23;
 }
 
 .graph-node {
