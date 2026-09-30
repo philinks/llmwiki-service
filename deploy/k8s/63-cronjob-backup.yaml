@@ -142,9 +142,13 @@ spec:
                   scp $SSHOPTS /staging/juicefs-data.tgz /staging/llmwiki.pgdump /staging/redis.rdb "$REMOTE:$DEST/"
 
                   # 远端三件都要存在且非空，否则整次备份算失败（避免留下"看起来有、其实缺件"的备份）
-                  ssh $SSHOPTS "$REMOTE" "cd $DEST && for f in juicefs-data.tgz llmwiki.pgdump redis.rdb; do [ -s \$f ] || { echo missing-or-empty: \$f >&2; exit 1; }; done"
+                  # 然后落 MANIFEST.txt（sha256，供还原时校验完整性）—— 它必须在三件都传完之后写
+                  ssh $SSHOPTS "$REMOTE" "cd $DEST && for f in juicefs-data.tgz llmwiki.pgdump redis.rdb; do [ -s \$f ] || { echo missing-or-empty: \$f >&2; exit 1; }; done && (sha256sum juicefs-data.tgz llmwiki.pgdump redis.rdb 2>/dev/null || shasum -a 256 juicefs-data.tgz llmwiki.pgdump redis.rdb) > MANIFEST.txt"
 
-                  printf 'llmwiki 备份 %s\n  juicefs-data.tgz  JuiceFS 卷内容（raw/ + wiki/ + schema/）\n  llmwiki.pgdump    PostgreSQL 逻辑备份（pg_dump -Fc，pg_restore 还原）\n  redis.rdb         Redis 全量快照 = JuiceFS 元数据\n' "$TS" | ssh $SSHOPTS "$REMOTE" "cat > $DEST/README.txt"
+                  # README.txt 一律最后写：它的存在即「本次备份完整结束」的标记。
+                  # restore-backup.sh 只把「有 README.txt + 三件非空 + 校验和一致」的目录当作可用备份，
+                  # 传输中途被打断留下的半个目录会被自动跳过。
+                  printf 'llmwiki 备份 %s\n  juicefs-data.tgz  JuiceFS 卷内容（raw/ + wiki/ + schema/）\n  llmwiki.pgdump    PostgreSQL 逻辑备份（pg_dump -Fc，pg_restore 还原）\n  redis.rdb         Redis 全量快照 = JuiceFS 元数据\n\n校验：sha256sum -c MANIFEST.txt（macOS：shasum -a 256 -c MANIFEST.txt）\n' "$TS" | ssh $SSHOPTS "$REMOTE" "cat > $DEST/README.txt"
 
                   # 保留最近 7 份（目录名即时间戳，按时间倒序取第 8 份起删除）
                   # 用 while read 而不是 xargs -r：后者是 GNU 扩展，备份机若是 macOS 会报错

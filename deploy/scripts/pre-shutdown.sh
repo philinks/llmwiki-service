@@ -13,7 +13,9 @@
 #
 # 执行完看到末尾的 ✅ 之后，才可以下电。
 #
-# ── 开机恢复顺序（下电的逆序，先起底层再起应用）─────────────────────────────
+# ── 开机恢复：直接跑 deploy/scripts/post-boot.sh（本脚本的逆序，含 JuiceFS 挂载自检）──
+#   它按「MinIO → Redis → 自检 JuiceFS → PostgreSQL → worker/api → 解除定时任务挂起」执行，
+#   等价于下面这份手工清单，避免漏步或顺序颠倒：
 #   1) juicefs/minio       scale 回 1（对象存储，JuiceFS 数据面）
 #   2) redis/redis         scale 回 1（JuiceFS 元数据面；务必等它 Ready 再挂 JuiceFS）
 #   3) 验证 JuiceFS 可挂载、文件在：起一个临时 pod 挂 llmwiki-data，ls /data/wiki
