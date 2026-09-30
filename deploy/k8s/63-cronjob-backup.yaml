@@ -1,0 +1,187 @@
+# 每日全量备份：把「三处数据」各存一份到集群外的 NFS 服务器，保留最近 7 份。
+#
+# 为什么必须离机备份：集群里三处持久化全在节点本地盘，且 JuiceFS 的元数据（Redis）AOF
+# 每秒才刷盘一次。全设备下电时，最后写入的元数据可能没落盘，表现为「刚导入的文件凭空消失」
+# ——这是不可控的。有一份离机副本，才能保证任何情况下都能还原。
+#
+# 备份三件套（缺一不可）：
+#   1) juicefs-data.tgz — JuiceFS 卷上的 raw 原件 + wiki 页面 + schema（走 llmwiki-data 卷打包，
+#      成为与 Redis/MinIO 健康无关的纯文件副本，最保险）
+#   2) llmwiki.pgdump   — PostgreSQL 逻辑备份（页面/链接/任务/领域等关系数据）
+#   3) redis.rdb        — Redis 全量快照，即 JuiceFS 的元数据（目录树/文件 inode）
+#
+# 传输出口：SSH/密钥推到独立备份机 bkpuser@192.168.2.10（私钥在 Secret llmwiki-backup-secret）。
+# 首次部署前需先把公钥装到该机器，否则认证会失败（BatchMode 下直接报错退出）：
+#
+#   ssh-copy-id -i <公钥文件> bkpuser@192.168.2.10
+#
+# 用法：
+#   kubectl apply -f deploy/k8s/63-cronjob-backup.yaml
+#   # 手动跑一次、并等它完成（停机脚本会自动做这一步）
+#   kubectl -n llmwiki create job --from=cronjob/llmwiki-backup backup-manual-$(date +%s)
+#
+# 依赖：Secret llmwiki-secret 里要有 REDIS_URL（指向 JuiceFS 的元数据库，
+#       见 02-secret.yaml 头部说明）。没有它会备份不出 redis.rdb。
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: llmwiki-backup
+  labels:
+    app.kubernetes.io/name: llmwiki-backup
+    app.kubernetes.io/component: backup
+spec:
+  # 04:00（北京时间）执行：避开 03:00 的 graph-rebuild 与 03:30 的 repair-links，
+  # 让备份尽量在队列空闲、没有大写入的时候做（tar 出来的快照才自洽）。
+  schedule: "0 20 * * *"
+  concurrencyPolicy: Forbid
+  # 错过触发点后最多补跑 1 小时，超过就等第二天，避免堆积
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      # 挂 JuiceFS（JuiceFS CSI 首次挂载可能耗时较久）+ 传 NFS，给足 3 小时
+      activeDeadlineSeconds: 10800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: llmwiki-backup
+        spec:
+          restartPolicy: Never
+          # 三个阶段串行准备到本地暂存，最后统一由 publish 落到 NFS：
+          # 这样只有 publish 一个容器需要写 NFS，不用操心各镜像默认用户与 NFS 权限的匹配。
+          initContainers:
+            # 1) 把 JuiceFS 卷上的内容打成 tar
+            - name: juicefs-tar
+              image: m.daocloud.io/docker.io/library/alpine:3.20
+              imagePullPolicy: IfNotPresent
+              command:
+                - sh
+                - -c
+                - |
+                  set -eu
+                  tar czf /staging/juicefs-data.tgz -C /data raw wiki schema
+                  ls -lh /staging/juicefs-data.tgz
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                  readOnly: true
+                - name: staging
+                  mountPath: /staging
+            # 2) PostgreSQL 逻辑备份（-Fc 自定义格式，可用 pg_restore 择要还原）
+            - name: pg-dump
+              image: m.daocloud.io/docker.io/library/postgres:16-alpine
+              imagePullPolicy: IfNotPresent
+              command:
+                - sh
+                - -c
+                - |
+                  set -eu
+                  pg_dump -Fc --no-owner -d "$DB_DSN" -f /staging/llmwiki.pgdump
+                  ls -lh /staging/llmwiki.pgdump
+              env:
+                - name: DB_DSN
+                  valueFrom:
+                    secretKeyRef:
+                      name: llmwiki-secret
+                      key: DB_DSN
+              volumeMounts:
+                - name: staging
+                  mountPath: /staging
+            # 3) Redis 全量快照 = JuiceFS 元数据。--rdb 从网络拉一份完整快照，
+            #    不必去读 server2 上的 hostPath，也不用停机。
+            - name: redis-dump
+              image: m.daocloud.io/docker.io/library/redis:7.2-alpine
+              imagePullPolicy: IfNotPresent
+              command:
+                - sh
+                - -c
+                - |
+                  set -eu
+                  # 不能用 redis-cli -u "$REDIS_URL"：对 redis://:pw@host 这种「空用户名」写法，
+                  # redis-cli 会发 AUTH <空字符串> <口令>，Redis 6+ 判 WRONGPASS（实测）。
+                  # 自己拆 URL 后走 -h/-p/-a（单参数 AUTH，即默认用户），口令取最后一个 @ 之前的部分。
+                  u="$REDIS_URL"
+                  ui="${u#*://}"; ui="${ui%@*}"
+                  case "$ui" in :*) pw="${ui#:}";; *) echo "REDIS_URL 用户名非空，本环境不支持" >&2; exit 1;; esac
+                  hostpart="${u##*@}"
+                  host="${hostpart%%:*}"; rest="${hostpart#*:}"; port="${rest%%/*}"; db="${u##*/}"
+                  redis-cli -h "$host" -p "$port" -a "$pw" --no-auth-warning -n "$db" --rdb /staging/redis.rdb
+                  ls -lh /staging/redis.rdb
+              env:
+                - name: REDIS_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: llmwiki-secret
+                      key: REDIS_URL
+              volumeMounts:
+                - name: staging
+                  mountPath: /staging
+          containers:
+            # 把暂存件推送到备份机，校验齐全后按时间保留最近 7 份
+            - name: publish
+              image: m.daocloud.io/docker.io/library/alpine:3.20
+              imagePullPolicy: IfNotPresent
+              command:
+                - sh
+                - -c
+                - |
+                  set -eu
+                  apk add --no-cache openssh-client >/dev/null
+
+                  REMOTE=bkpuser@192.168.2.10
+                  KEY=/keys/id_ed25519
+                  # BatchMode=yes：无人值守时绝不挂在交互式口令提示上，认证失败就直接报错退出
+                  SSHOPTS="-i $KEY -o UserKnownHostsFile=/work/known_hosts -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=15"
+
+                  TS="$(date +%Y%m%d-%H%M%S)"
+                  DEST="llmwiki-backup/$TS"
+
+                  ssh $SSHOPTS "$REMOTE" "mkdir -p $DEST"
+                  scp $SSHOPTS /staging/juicefs-data.tgz /staging/llmwiki.pgdump /staging/redis.rdb "$REMOTE:$DEST/"
+
+                  # 远端三件都要存在且非空，否则整次备份算失败（避免留下"看起来有、其实缺件"的备份）
+                  ssh $SSHOPTS "$REMOTE" "cd $DEST && for f in juicefs-data.tgz llmwiki.pgdump redis.rdb; do [ -s \$f ] || { echo missing-or-empty: \$f >&2; exit 1; }; done"
+
+                  printf 'llmwiki 备份 %s\n  juicefs-data.tgz  JuiceFS 卷内容（raw/ + wiki/ + schema/）\n  llmwiki.pgdump    PostgreSQL 逻辑备份（pg_dump -Fc，pg_restore 还原）\n  redis.rdb         Redis 全量快照 = JuiceFS 元数据\n' "$TS" | ssh $SSHOPTS "$REMOTE" "cat > $DEST/README.txt"
+
+                  # 保留最近 7 份（目录名即时间戳，按时间倒序取第 8 份起删除）
+                  # 用 while read 而不是 xargs -r：后者是 GNU 扩展，备份机若是 macOS 会报错
+                  # 目录名一律是时间戳，不会以 - 开头，故 rm 不写 --（BSD rm 对 -- 支持不一致）
+                  ssh $SSHOPTS "$REMOTE" 'cd llmwiki-backup && ls -1dt */ 2>/dev/null | tail -n +8 | while IFS= read -r d; do rm -rf "$d"; done'
+
+                  echo "本次备份完成：$REMOTE:$DEST"
+                  ssh $SSHOPTS "$REMOTE" "ls -lh $DEST; echo '--- 现有备份 ---'; ls -1dt llmwiki-backup/*/ 2>/dev/null"
+              volumeMounts:
+                - name: staging
+                  mountPath: /staging
+                  readOnly: true
+                - name: sshkey
+                  mountPath: /keys
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: "1"
+                  memory: 512Mi
+          volumes:
+            # 本地暂存：装得下 2.8G 的 tar + pg/redis 转储
+            - name: staging
+              emptyDir:
+                sizeLimit: 8Gi
+            - name: data
+              persistentVolumeClaim:
+                claimName: llmwiki-data
+            # 备份机私钥（Secret llmwiki-backup-secret）。0600 且归 root，否则 ssh 会以"权限过宽"拒绝使用
+            - name: sshkey
+              secret:
+                secretName: llmwiki-backup-secret
+                defaultMode: 0400
+            # 可写的 known_hosts 落点：首次连接自动记录指纹，之后校验
+            - name: work
+              emptyDir: {}
