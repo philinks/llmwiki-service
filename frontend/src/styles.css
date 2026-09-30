@@ -467,6 +467,13 @@ code {
   background: none;
 }
 
+/* KaTeX 块级公式：窄栏（对话栏）下允许横向滚动，避免长公式撑破布局 */
+.markdown-body .katex-display {
+  padding: 2px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
 .markdown-body blockquote {
   padding: 6px 12px;
   background: var(--accent-soft);
