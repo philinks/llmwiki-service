@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { posix, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -21,7 +21,7 @@ import { ASSET_DIR } from './wikiStore';
  * 抽取文档里「值得放进 wiki」的插图（设计文档 §2.2 的补充）。
  *
  * 图片来源：
- *   - PDF → pdfimages（poppler 自带，与 OCR 共用一个依赖）
+ *   - PDF → pdftohtml 取页面上的放置矩形 + pdftoppm 重渲裁切（poppler 自带，与 OCR 共用依赖）
  *   - pptx/docx → ZIP 里的 media 目录（与 OCR 无关，纯解压）
  *
  * 「有价值」只能靠启发式判断，因为集群里只有文本推理服务、没有视觉模型 —— LLM 看不见图，
@@ -33,17 +33,16 @@ const log = createLogger({ mod: 'worker', sub: 'images' });
 
 const run = promisify(execFile);
 
-/** pdfimages 限时：整份文档的图片一次性导出，几十页实测几秒。 */
-const PDFIMAGES_TIMEOUT_MS = 180_000;
+/** poppler 调用限时：pdftohtml 解析整份文档实测几秒；裁切一张要重渲整页，实测约 3s。 */
+const POPPLER_TIMEOUT_MS = 180_000;
 
 /**
- * 只从 PDF 前 N 页抽图。pdfimages 会先把所有图写到磁盘再筛，几百页的全彩扫描件
- * 能写满 worker 的 /tmp（emptyDir 2Gi）；而最终落库的图还有 20 张上限，
- * 后面的页本来就留不下来，所以直接从源头限制范围。
+ * 只从 PDF 前 N 页抽图。几百页的文档走完整条抽图链路既费 CPU 又占 /tmp，
+ * 而最终落库的图还有 20 张上限，后面的页本来就留不下来，所以从源头限制范围。
  */
 const MAX_PDF_IMAGE_PAGES = 100;
 
-/** 短边下限：低于此值的多半是图标、项目符号、二维码。 */
+/** 短边下限：低于此值的多半是图标、项目符号、二维码（按 300dpi 裁切后的像素计，200px ≈ 0.67in）。 */
 const MIN_SHORT_SIDE = 200;
 /** 面积下限：拦掉 280x274 这类 logo（短边够长但整体很小）。 */
 const MIN_AREA = 300 * 300;
@@ -120,10 +119,9 @@ function dimensionAccepted(width: number, height: number): boolean {
  *  - 「内容去重」放在最后一道筛选，避免同一张图反复参与统计；
  *  - 预算截断放最后，它只影响「留几张」，不影响「哪些是内容图」的判断。
  *
- * 蒙版（PDF 的 smask）不在这里判：抽取阶段用 `pdfimages -list` 的 type 列直接剔除。
- * 早前按「同尺寸体积远小于最大图」猜蒙版，实测把扫描件里 27 张低复杂度的真图误删了。
+ * 蒙版（PDF 的 smask）不在这里判：改走页面放置框之后，没被画到页面上的蒙版本来就不会进候选。
  *
- * preDroppedByDimension：抽取阶段已按清单尺寸预筛掉的张数，仅用于把 warning 的总数报准
+ * preDroppedByDimension：抽取阶段已按渲染尺寸预筛掉的张数，仅用于把 warning 的总数报准
  * （那些图同样属于「过小/过扁」，只是没进这个函数）。
  */
 function selectImages(candidates: Candidate[], hasTextLayer: boolean, preDroppedByDimension = 0): {
@@ -221,143 +219,277 @@ function selectImages(candidates: Candidate[], hasTextLayer: boolean, preDropped
   return { images: withinBudget, warnings };
 }
 
-/** `pdfimages -list` 里一行内嵌图的元信息。 */
-interface PdfImageMeta {
-  width: number;
-  height: number;
-  /** 是否为蒙版：清单的 type 列，只有真正的位图标 `image`，透明通道蒙版标 `smask`。 */
-  smask: boolean;
+/**
+ * PDF 取图走「页面渲染」而不是直接导出内嵌图流，是因为 pdfimages 的两个硬伤（实测 ECOC26-682.pdf）：
+ *
+ *  - 朝向：该文档第 2 页的 23 个图片对象全部按 `(w, 0, 0, -h, x, y)` 放置（d 为负 = 带一次上下翻转），
+ *    而 pdfimages 导出的是未套用该变换的原始采样。把导出的图与页面渲染做互相关：上下镜像 r=0.92，
+ *    正立只有 0.15~0.27 —— 抽出来的图相对读者在 PDF 里看到的正好上下颠倒；
+ *  - 完整性：出版商会把一整张 figure 切成若干条首尾相接的 XObject 存（Fig.1 被切成 5 条
+ *    207.12x41.34pt 的横带），pdfimages 只能一条一条抽，每张都只是整图的零头。
+ *
+ * 所以改成：pdftohtml 拿图片在页面上的放置矩形 → 合并相邻切片还原整图 → pdftoppm 按矩形
+ * 重渲该页再裁切。这样出来的图与读者看到的完全一致，朝向与完整度都不需要额外校正。
+ */
+/** pdftohtml 的坐标空间：默认 zoom 1.5，即 108 dpi。 */
+const PDFTOHTML_DPI = 108;
+/** 裁切图的分辨率：论文插图 300dpi 足够，再高只是徒增体积。 */
+const FIGURE_RENDER_DPI = 300;
+/** 纵向间隙不超过它（108dpi 像素，约 5pt）且横向重叠的相邻框，判为同一张图的切片。 */
+const SLICE_MERGE_GAP_PX = 8;
+/** 横向重叠占较窄一方的比例下限：低于此值是并排的两张图，不能合并。 */
+const SLICE_MERGE_OVERLAP = 0.6;
+/** 单份文档最多渲多少张：裁切一张要重渲整页（实测约 3s），必须封顶。 */
+const MAX_RENDERS = 40;
+
+/** 页面上的一个图片放置框（108dpi 像素，原点在页面左上、y 向下）。 */
+interface ImageBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+interface PdfPageImageBoxes {
+  page: number;
+  widthPx: number;
+  heightPx: number;
+  boxes: ImageBox[];
 }
 
 /**
- * 读 `pdfimages -list` 的清单，返回 `"<页>-<序号>"` → 元信息。
+ * 解析 `pdftohtml -xml` 的输出，按页取出所有图片的放置矩形。
  *
- * 两个用处：
- *  - type 列直接标出 `smask`，比按体积猜蒙版精确（实测白皮书 63 张 `image` + 3 张 `smask`，
- *    而扫描件 450 张全是 `image` —— 蒙版规则在那里只会误删真图）；
- *  - width/height 列让尺寸过滤发生在「读文件」之前，几百张图不必逐个读进内存。
- *
- * 清单拿不到（命令失败）时返回空 Map，调用方退化为没有任何前置过滤。
+ * `<image>` 的 width/height 是**带符号**的：pdftohtml 用负的高度表示这张图经过了翻转
+ * （对应 PDF 里 `d<0` 的放置矩阵），此时 top 落在框的下边缘。所以上下边要取 top 与
+ * top+height 的较小/较大者，不能直接按 top ~ top+height 算。
  */
-async function listPdfImages(absPath: string): Promise<Map<string, PdfImageMeta>> {
-  const meta = new Map<string, PdfImageMeta>();
-  let stdout: string;
-  try {
-    const res = await run(
-      'pdfimages',
-      ['-list', '-f', '1', '-l', String(MAX_PDF_IMAGE_PAGES), absPath],
-      { timeout: PDFIMAGES_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
-    );
-    stdout = res.stdout;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new Error('镜像内未找到 pdfimages 命令（请确认镜像已安装 poppler-utils）');
-    }
-    log.warn('pdfimages -list failed; skipping pre-filter', { absPath, err: String(err) });
-    return meta;
-  }
+function parsePdfImageBoxes(xml: string): PdfPageImageBoxes[] {
+  const pages: PdfPageImageBoxes[] = [];
+  const pageRe = /<page\b[^>]*>([\s\S]*?)<\/page>/g;
+  let pageMatch: RegExpExecArray | null;
+  while ((pageMatch = pageRe.exec(xml)) !== null) {
+    const openTag = pageMatch[0].slice(0, pageMatch[0].indexOf('>') + 1);
+    const page = Number.parseInt(/\bnumber="(-?\d+)"/.exec(openTag)?.[1] ?? '', 10);
+    if (!Number.isFinite(page)) continue;
+    const widthPx = Number.parseInt(/\bwidth="(-?\d+)"/.exec(openTag)?.[1] ?? '', 10);
+    const heightPx = Number.parseInt(/\bheight="(-?\d+)"/.exec(openTag)?.[1] ?? '', 10);
 
-  for (const line of stdout.split('\n')) {
-    // 列：page num type width height color comp bpc enc interp object ID x-ppi y-ppi size ratio
-    const cols = line.trim().split(/\s+/);
-    if (cols.length < 5) continue;
-    const page = Number.parseInt(cols[0] as string, 10);
-    const num = Number.parseInt(cols[1] as string, 10);
-    const width = Number.parseInt(cols[3] as string, 10);
-    const height = Number.parseInt(cols[4] as string, 10);
-    // 表头与分隔线在这里被三者一起挡掉
-    if (!Number.isFinite(page) || !Number.isFinite(num) || !Number.isFinite(width) || !Number.isFinite(height)) {
-      continue;
+    const boxes: ImageBox[] = [];
+    const imageRe = /<image\b[^>]*>/g;
+    let imageMatch: RegExpExecArray | null;
+    while ((imageMatch = imageRe.exec(pageMatch[1] as string)) !== null) {
+      const tag = imageMatch[0];
+      const top = Number.parseInt(/\btop="(-?\d+)"/.exec(tag)?.[1] ?? '', 10);
+      const left = Number.parseInt(/\bleft="(-?\d+)"/.exec(tag)?.[1] ?? '', 10);
+      const width = Number.parseInt(/\bwidth="(-?\d+)"/.exec(tag)?.[1] ?? '', 10);
+      const height = Number.parseInt(/\bheight="(-?\d+)"/.exec(tag)?.[1] ?? '', 10);
+      if (![top, left, width, height].every((n) => Number.isFinite(n))) continue;
+      const x1 = left + Math.min(0, width);
+      const x2 = left + Math.max(0, width);
+      const y1 = top + Math.min(0, height);
+      const y2 = top + Math.max(0, height);
+      if (x2 - x1 <= 0 || y2 - y1 <= 0) continue;
+      boxes.push({ x1, y1, x2, y2 });
     }
-    meta.set(`${page}-${num}`, { width, height, smask: cols[2] !== 'image' });
+    pages.push({
+      page,
+      widthPx: Number.isFinite(widthPx) ? widthPx : 0,
+      heightPx: Number.isFinite(heightPx) ? heightPx : 0,
+      boxes,
+    });
   }
-  return meta;
+  return pages;
 }
 
-/** PDF：pdfimages 把每张内嵌图导出成独立 PNG，文件名形如 img-<页>-<序号>.png。 */
+/** 横向重叠占较窄一方的比例。 */
+function overlapRatio(a: ImageBox, b: ImageBox): number {
+  const overlap = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
+  if (overlap <= 0) return 0;
+  return overlap / Math.min(a.x2 - a.x1, b.x2 - b.x1);
+}
+
+/**
+ * 把「一张 figure 被切成若干条」的相邻框合并回整张图。判据是横向重叠 >= 60% 且纵向间隙
+ * <= SLICE_MERGE_GAP_PX —— 出版商切出来的条首尾相接（实测间隙为 0），而并排的两张图横向
+ * 重叠很低、图与图之间又隔着图注，间隙会被拉开。扫到不再变化为止，因为合并后的框可能
+ * 又与下一条相接。
+ */
+function mergeImageBoxes(boxes: ImageBox[]): ImageBox[] {
+  let groups = boxes.map((box) => ({ ...box }));
+  for (let pass = 0; pass < 5; pass += 1) {
+    const merged: ImageBox[] = [];
+    let changed = false;
+    for (const box of [...groups].sort((a, b) => a.y1 - b.y1)) {
+      const hit = merged.find(
+        (group) =>
+          overlapRatio(group, box) >= SLICE_MERGE_OVERLAP &&
+          Math.max(group.y1, box.y1) - Math.min(group.y2, box.y2) <= SLICE_MERGE_GAP_PX,
+      );
+      if (!hit) {
+        merged.push({ ...box });
+        continue;
+      }
+      hit.x1 = Math.min(hit.x1, box.x1);
+      hit.y1 = Math.min(hit.y1, box.y1);
+      hit.x2 = Math.max(hit.x2, box.x2);
+      hit.y2 = Math.max(hit.y2, box.y2);
+      changed = true;
+    }
+    groups = merged;
+    if (!changed) break;
+  }
+  return groups;
+}
+
+/** 108dpi 的放置框换算成裁切图的目标像素尺寸。 */
+function renderedSize(box: ImageBox): { width: number; height: number } {
+  const scale = FIGURE_RENDER_DPI / PDFTOHTML_DPI;
+  return {
+    width: Math.round((box.x2 - box.x1) * scale),
+    height: Math.round((box.y2 - box.y1) * scale),
+  };
+}
+
+/**
+ * 让 pdftoppm 重渲该页并把放置框那块裁出来。单张失败返回 null —— 图只是增强，
+ * 不该让整份文档的抽取失败。
+ */
+async function renderBox(
+  absPath: string,
+  tempDir: string,
+  target: { page: number; box: ImageBox; pageWidthPx: number; pageHeightPx: number },
+  seq: number,
+): Promise<{ data: Buffer; width: number; height: number } | null> {
+  const scale = FIGURE_RENDER_DPI / PDFTOHTML_DPI;
+  const { box } = target;
+  const x = Math.max(0, Math.round(box.x1 * scale));
+  const y = Math.max(0, Math.round(box.y1 * scale));
+  let width = Math.max(1, Math.round((box.x2 - box.x1) * scale));
+  let height = Math.max(1, Math.round((box.y2 - box.y1) * scale));
+  // 越界的框会让 pdftoppm 直接报错，先按页面尺寸夹一下
+  if (target.pageWidthPx > 0) width = Math.min(width, Math.round(target.pageWidthPx * scale) - x);
+  if (target.pageHeightPx > 0) height = Math.min(height, Math.round(target.pageHeightPx * scale) - y);
+  if (width <= 0 || height <= 0) return null;
+
+  const base = join(tempDir, `crop-${target.page}-${seq}`);
+  try {
+    await run(
+      'pdftoppm',
+      [
+        '-r', String(FIGURE_RENDER_DPI),
+        '-f', String(target.page),
+        '-l', String(target.page),
+        '-x', String(x),
+        '-y', String(y),
+        '-W', String(width),
+        '-H', String(height),
+        '-png',
+        '-singlefile',
+        absPath,
+        base,
+      ],
+      { timeout: POPPLER_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+    );
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error('镜像内未找到 pdftoppm 命令（请确认镜像已安装 poppler-utils）');
+    }
+    log.warn('pdftoppm crop failed', { absPath, page: target.page, err: String(err) });
+    return null;
+  }
+
+  const data = await readFile(`${base}.png`).catch(() => null);
+  if (!data) return null;
+  const dim = dimensionsOf(data);
+  return dim ? { data, width: dim.width, height: dim.height } : null;
+}
+
+/** PDF：pdftohtml 取页面放置框 → 合并切片 → pdftoppm 重渲裁切，产出与读者所见一致的整图。 */
 async function extractPdfImages(absPath: string, hasTextLayer: boolean): Promise<{
   images: DocImage[];
   warnings: string[];
 }> {
   const tempDir = await mkdtemp(join(tmpdir(), 'llmwiki-img-'));
   try {
-    const listing = await listPdfImages(absPath);
-
-    await run(
-      'pdfimages',
-      ['-png', '-p', '-f', '1', '-l', String(MAX_PDF_IMAGE_PAGES), absPath, join(tempDir, 'img')],
-      { timeout: PDFIMAGES_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
-    ).catch((err: unknown) => {
+    // pdftohtml 会把内嵌图导出到「输入文件所在目录」（实测：`-stdout` 只改 XML 的去向，
+    // 图片照样落盘，文件名 <输入名>-<页>_<序号>.<ext>）。直接喂原始路径会把几十张图灌进
+    // JuiceFS 的 raw 目录，所以先软链到临时目录再解析，产物随临时目录一起清掉。
+    const srcLink = join(tempDir, 'src.pdf');
+    let xml: string | null = null;
+    try {
+      await symlink(absPath, srcLink);
+      const result = await run(
+        'pdftohtml',
+        ['-xml', '-stdout', '-noframes', '-f', '1', '-l', String(MAX_PDF_IMAGE_PAGES), srcLink],
+        { timeout: POPPLER_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 },
+      );
+      xml = result.stdout;
+    } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        throw new Error('镜像内未找到 pdfimages 命令（请确认镜像已安装 poppler-utils）');
+        throw new Error('镜像内未找到 pdftohtml 命令（请确认镜像已安装 poppler-utils）');
       }
       // PDF 结构异常时抽不到图不该让整个 ingest 失败：图只是增强，正文才是主体
-      log.warn('pdfimages failed; skipping images', { absPath, err: String(err) });
-      return null;
-    });
+      log.warn('pdftohtml failed; skipping images', { absPath, err: String(err) });
+    }
+    if (xml === null) return { images: [], warnings: ['PDF 解析失败，已跳过图片抽取'] };
 
-    const names = (await readdir(tempDir)).filter((name) => /^img-\d+-\d+\.png$/.test(name));
-    // 文件名里的页码与序号都是定宽补零的，但仍按数值排序以免补零位数变化时错序
-    names.sort((a, b) => {
-      const ma = /^img-(\d+)-(\d+)\.png$/.exec(a);
-      const mb = /^img-(\d+)-(\d+)\.png$/.exec(b);
-      if (!ma || !mb) return 0;
-      const pa = Number.parseInt(ma[1] as string, 10);
-      const pb = Number.parseInt(mb[1] as string, 10);
-      return pa === pb ? Number.parseInt(ma[2] as string, 10) - Number.parseInt(mb[2] as string, 10) : pa - pb;
+    // 先合并切片、再按裁切后的像素尺寸预筛：不合格的框根本不进重渲环节（一张要 3s）
+    const targets: { page: number; box: ImageBox; pageWidthPx: number; pageHeightPx: number }[] = [];
+    let prefiltered = 0;
+    for (const page of parsePdfImageBoxes(xml)) {
+      for (const box of mergeImageBoxes(page.boxes)) {
+        const size = renderedSize(box);
+        if (!dimensionAccepted(size.width, size.height)) {
+          prefiltered += 1;
+          continue;
+        }
+        targets.push({ page: page.page, box, pageWidthPx: page.widthPx, pageHeightPx: page.heightPx });
+      }
+    }
+    // 阅读顺序：页码升序，同页大图在前
+    targets.sort((a, b) => {
+      if (a.page !== b.page) return a.page - b.page;
+      const areaA = (a.box.x2 - a.box.x1) * (a.box.y2 - a.box.y1);
+      const areaB = (b.box.x2 - b.box.x1) * (b.box.y2 - b.box.y1);
+      return areaB - areaA;
     });
 
     const candidates: Candidate[] = [];
-    let masks = 0;
-    let prefiltered = 0;
-    for (const name of names) {
-      const matched = /^img-(\d+)-(\d+)\.png$/.exec(name);
-      if (!matched) continue;
-      const page = Number.parseInt(matched[1] as string, 10);
-      const num = Number.parseInt(matched[2] as string, 10);
-      // 文件名是补零的（img-009-000.png），清单里的数字没有补零，所以两边都转成数值再拼 key
-      const meta = listing.get(`${page}-${num}`);
-
-      // 蒙版是透明通道的灰度副本，不是内容图；清单的 type 列直接标出，不必猜
-      if (meta?.smask) {
-        masks += 1;
-        continue;
+    const seen = new Set<string>();
+    let totalBytes = 0;
+    let renders = 0;
+    for (const target of targets) {
+      if (candidates.length >= MAX_IMAGES || totalBytes > MAX_TOTAL_BYTES) break;
+      if (renders >= MAX_RENDERS) {
+        log.warn('pdf render budget reached', { absPath, targets: targets.length, renders });
+        break;
       }
-      // 清单里的尺寸先过一遍：尺寸不过关的图（图标、分隔条）没必要读进内存
-      if (meta && !dimensionAccepted(meta.width, meta.height)) {
-        prefiltered += 1;
-        continue;
-      }
-
-      const filePath = join(tempDir, name);
-      // 再看磁盘体积，超限的直接跳过，避免把几十 MB 的大图读进内存
-      const info = await stat(filePath).catch(() => null);
-      if (!info || info.size > MAX_IMAGE_BYTES) continue;
-      const data = await readFile(filePath);
-      const dim = dimensionsOf(data);
-      if (!dim) continue;
+      renders += 1;
+      const shot = await renderBox(absPath, tempDir, target, renders);
+      if (!shot) continue;
+      const hash = createHash('sha256').update(shot.data).digest('hex');
+      if (seen.has(hash)) continue; // 同一张图在目录/正文各出现一次时，后面的重渲白做，先挡住
+      seen.add(hash);
+      totalBytes += shot.data.byteLength;
       candidates.push({
-        page,
-        width: dim.width,
-        height: dim.height,
-        bytes: data.byteLength,
-        data,
+        page: target.page,
+        width: shot.width,
+        height: shot.height,
+        bytes: shot.data.byteLength,
+        data: shot.data,
         ext: '.png',
       });
     }
-    log.info('pdf images exported', {
+    log.info('pdf figures rendered', {
       absPath,
-      exported: names.length,
-      masks,
+      boxes: targets.length,
       prefiltered,
+      renders,
       candidates: candidates.length,
     });
 
-    const selected = selectImages(candidates, hasTextLayer, prefiltered);
-    if (masks > 0) {
-      selected.warnings.unshift(`跳过 ${masks} 张透明通道蒙版（pdfimages 标记为 smask，不是内容图）`);
-    }
-    return selected;
+    return selectImages(candidates, hasTextLayer, prefiltered);
   } finally {
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }

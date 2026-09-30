@@ -90,7 +90,7 @@ export async function processJob(job: ClaimedJob): Promise<void> {
   const source = job.source;
 
   // ---- 5 增量缓存：来源内容未变则跳过，省下抽图与两次 LLM 调用 ----
-  // 刻意排在读文件之前：抽插图（pdfimages 全量导出）与扫描件 OCR 都是几十秒到几分钟的活，
+  // 刻意排在读文件之前：抽插图（逐张重渲整页裁切）与扫描件 OCR 都是几十秒到几分钟的活，
   // 缓存命中时做这些纯属浪费，还会往 PV 写入最终没人引用的图片。
   await markProgress(job.id, 5, 'checking incremental cache');
   if (
