@@ -17,6 +17,7 @@ import type {
   ProjectUpdateResult,
   SearchResult,
   SourceItem,
+  StatsData,
 } from './api'
 
 export function mockHealth(): Health {
@@ -368,6 +369,134 @@ export function mockGraph(): GraphData {
       projectName: MOCK_PROJECTS[0]?.name ?? null,
     })),
     edges: GRAPH_EDGES.map(([from, to]) => ({ from, to })),
+  }
+}
+
+/** 统计 mock：直接由 PAGES / GRAPH_EDGES / mockSources 现算，口径与其余 mock 保持一致。 */
+export function mockStats(): StatsData {
+  const indeg = new Map<string, number>()
+  const outdeg = new Map<string, number>()
+  for (const [from, to] of GRAPH_EDGES) {
+    outdeg.set(from, (outdeg.get(from) ?? 0) + 1)
+    indeg.set(to, (indeg.get(to) ?? 0) + 1)
+  }
+
+  const byType = new Map<string, number>()
+  for (const page of PAGES) byType.set(page.type, (byType.get(page.type) ?? 0) + 1)
+
+  const sources = mockSources()
+  const byDocType = new Map<string, number>()
+  const byStatus = new Map<string, number>()
+  for (const source of sources) {
+    byDocType.set(source.docType, (byDocType.get(source.docType) ?? 0) + 1)
+    byStatus.set(source.status, (byStatus.get(source.status) ?? 0) + 1)
+  }
+
+  const byJobState = new Map<string, number>()
+  for (const job of mockJobs()) byJobState.set(job.state, (byJobState.get(job.state) ?? 0) + 1)
+
+  const growth = new Map<string, number>()
+  const sourcePages = new Map<string, number>()
+  const sourceTypes = new Map<string, { concept: number; entity: number; other: number }>()
+  const sourceInLinks = new Map<string, number>()
+  let chars = 0
+  for (const page of PAGES) {
+    const day = page.updatedAt.slice(0, 10)
+    growth.set(day, (growth.get(day) ?? 0) + 1)
+    chars += page.body.length
+    if (!page.source) continue
+
+    const sid = page.source.id
+    sourcePages.set(sid, (sourcePages.get(sid) ?? 0) + 1)
+    sourceInLinks.set(sid, (sourceInLinks.get(sid) ?? 0) + (indeg.get(page.id) ?? 0))
+    const mix = sourceTypes.get(sid) ?? { concept: 0, entity: 0, other: 0 }
+    if (page.type === 'concept') mix.concept += 1
+    else if (page.type === 'entity') mix.entity += 1
+    else mix.other += 1
+    sourceTypes.set(sid, mix)
+  }
+
+  // 入链分布分桶，边界与后端 CASE WHEN 保持一致
+  const BUCKETS = ['0', '1', '2-3', '4-7', '8-15', '16-31', '32+']
+  const bucketOf = (c: number) =>
+    c === 0 ? '0' : c === 1 ? '1' : c <= 3 ? '2-3' : c <= 7 ? '4-7' : c <= 15 ? '8-15' : c <= 31 ? '16-31' : '32+'
+  const bucketCounts = new Map<string, number>()
+  for (const page of PAGES) {
+    const key = bucketOf(indeg.get(page.id) ?? 0)
+    bucketCounts.set(key, (bucketCounts.get(key) ?? 0) + 1)
+  }
+
+  const sourceById = new Map(sources.map((source) => [source.id, source]))
+
+  const domainName = MOCK_PROJECTS[0]?.name ?? null
+
+  return {
+    scope: { all: false, projects: MOCK_PROJECTS.map((p) => ({ id: p.id, name: p.name })) },
+    totals: {
+      pages: PAGES.length,
+      links: GRAPH_EDGES.length,
+      sources: sources.length,
+      orphans: PAGES.filter((page) => (indeg.get(page.id) ?? 0) === 0).length,
+      sinks: PAGES.filter((page) => (outdeg.get(page.id) ?? 0) === 0).length,
+      avgBodyChars: Math.round(chars / Math.max(1, PAGES.length)),
+    },
+    topCited: [...PAGES]
+      .sort((a, b) => (indeg.get(b.id) ?? 0) - (indeg.get(a.id) ?? 0) || a.path.localeCompare(b.path))
+      .map((page) => ({
+        id: page.id,
+        path: page.path,
+        title: page.title,
+        type: page.type,
+        projectName: domainName,
+        inLinks: indeg.get(page.id) ?? 0,
+        outLinks: outdeg.get(page.id) ?? 0,
+        bodyChars: page.body.length,
+      })),
+    byType: [...byType].map(([type, count]) => ({ type, count })).sort((a, b) => b.count - a.count),
+    byDocType: [...byDocType].map(([docType, count]) => ({ docType, count })),
+    bySourceStatus: [...byStatus].map(([status, count]) => ({ status, count })),
+    byJobState: [...byJobState].map(([state, count]) => ({ state, count })),
+    byProject: MOCK_PROJECTS.map((project) => ({
+      id: project.id,
+      name: project.name,
+      pages: project.pageCount ?? 0,
+      sources: project.sourceCount ?? 0,
+    })),
+    growth: [...growth].map(([day, count]) => ({ day, count })).sort((a, b) => a.day.localeCompare(b.day)),
+    topSources: [...sourcePages]
+      .map(([id, pages]) => {
+        const known = sourceById.get(id)
+        return { id, path: known?.path ?? id, docType: known?.docType ?? null, projectName: domainName, pages }
+      })
+      .sort((a, b) => b.pages - a.pages),
+    topConceptSources: [...sourceTypes]
+      .filter(([, mix]) => mix.concept > 0)
+      .map(([id, mix]) => {
+        const known = sourceById.get(id)
+        return {
+          id,
+          path: known?.path ?? id,
+          docType: known?.docType ?? null,
+          projectName: domainName,
+          ...mix,
+          pages: sourcePages.get(id) ?? 0,
+        }
+      })
+      .sort((a, b) => b.concept - a.concept || b.pages - a.pages),
+    topCitedSources: [...sourceInLinks]
+      .map(([id, inLinks]) => {
+        const known = sourceById.get(id)
+        return {
+          id,
+          path: known?.path ?? id,
+          docType: known?.docType ?? null,
+          projectName: domainName,
+          inLinks,
+          pages: sourcePages.get(id) ?? 0,
+        }
+      })
+      .sort((a, b) => b.inLinks - a.inLinks),
+    inLinkBuckets: BUCKETS.map((bucket) => ({ bucket, count: bucketCounts.get(bucket) ?? 0 })),
   }
 }
 

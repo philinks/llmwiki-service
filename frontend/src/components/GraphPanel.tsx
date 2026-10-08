@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import type { GraphData, GraphEdge, GraphNode } from '../api'
 
-/** 节点类型配色，左栏清单的图例与画布共用。 */
+/** 节点类型配色，左栏清单、画布与统计看板共用。 */
 const TYPE_COLORS: Record<string, string> = {
   overview: '#2563eb',
   entity: '#0f766e',
@@ -21,8 +21,8 @@ const TYPE_LABELS: Record<string, string> = {
   comparison: '对比',
 }
 
-const colorOf = (type: string) => TYPE_COLORS[type] ?? '#475569'
-const labelOf = (type: string) => TYPE_LABELS[type] ?? type
+export const colorOf = (type: string) => TYPE_COLORS[type] ?? '#475569'
+export const labelOf = (type: string) => TYPE_LABELS[type] ?? type
 
 // 画布用固定边长：SVG 靠 viewBox 等比缩放到可用空间，画布越大文字反而被缩得越小。
 const CANVAS = 1000

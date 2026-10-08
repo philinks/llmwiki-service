@@ -8,6 +8,7 @@ import { ingestRouter } from './routes/ingest';
 import { pagesRouter } from './routes/pages';
 import { projectsRouter } from './routes/projects';
 import { searchRouter } from './routes/search';
+import { statsRouter } from './routes/stats';
 
 /**
  * API 服务入口（设计文档 §3.1 / §5.1）：无状态 REST + SSE，可多副本。
@@ -39,6 +40,7 @@ app.use('/api', projectsRouter);
 app.use('/api', ingestRouter);
 app.use('/api', pagesRouter);
 app.use('/api', searchRouter);
+app.use('/api', statsRouter);
 app.use('/api', chatRouter);
 
 // 未命中任何路由

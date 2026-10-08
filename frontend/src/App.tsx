@@ -7,6 +7,7 @@ import {
   getPageContent,
   getPages,
   getProjects,
+  getStats,
   isMockActive,
   subscribeMock,
   type GraphData,
@@ -14,8 +15,10 @@ import {
   type PageContent,
   type PageMeta,
   type Project,
+  type StatsData,
 } from './api'
 import ChatPanel from './components/ChatPanel'
+import DashboardPanel, { StatsRankList } from './components/DashboardPanel'
 import DomainDialog from './components/DomainDialog'
 import { GraphCanvas, GraphNodeList } from './components/GraphPanel'
 import IngestPanel from './components/IngestPanel'
@@ -23,15 +26,16 @@ import KnowledgeTree from './components/KnowledgeTree'
 import PageView from './components/PageView'
 import SearchPanel from './components/SearchPanel'
 
-type LeftTab = 'tree' | 'search' | 'ingest' | 'graph'
-/** 中栏展示什么：页面详情，或整幅知识图谱。 */
-type CenterView = 'page' | 'graph'
+type LeftTab = 'tree' | 'search' | 'ingest' | 'graph' | 'stats'
+/** 中栏展示什么：页面详情、整幅知识图谱，或统计看板。 */
+type CenterView = 'page' | 'graph' | 'stats'
 
 const TABS: Array<{ key: LeftTab; label: string }> = [
   { key: 'tree', label: '知识树' },
   { key: 'search', label: '搜索' },
   { key: 'ingest', label: '导入' },
   { key: 'graph', label: '图谱' },
+  { key: 'stats', label: '统计' },
 ]
 
 export default function App() {
@@ -52,6 +56,9 @@ export default function App() {
   const [graph, setGraph] = useState<GraphData | null>(null)
   const [graphLoading, setGraphLoading] = useState(false)
   const [graphError, setGraphError] = useState<string | null>(null)
+  const [stats, setStats] = useState<StatsData | null>(null)
+  const [statsLoading, setStatsLoading] = useState(false)
+  const [statsError, setStatsError] = useState<string | null>(null)
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   /** 当前打开页面所属领域：跨领域视图下它与下拉框选项不同，页面内的跳转要留在这一域内。 */
   const [pageProject, setPageProject] = useState<string | null>(null)
@@ -126,6 +133,25 @@ export default function App() {
     void loadGraph()
   }, [tab, loadGraph])
 
+  const loadStats = useCallback(async () => {
+    setStatsLoading(true)
+    setStatsError(null)
+    try {
+      setStats(await getStats(project))
+    } catch (err) {
+      setStats(null)
+      setStatsError(errMessage(err))
+    } finally {
+      setStatsLoading(false)
+    }
+  }, [project])
+
+  // 统计同理：只在停留在「统计」Tab 时拉取
+  useEffect(() => {
+    if (tab !== 'stats') return
+    void loadStats()
+  }, [tab, loadStats])
+
   /** 切换领域：先前打开的页面属于旧领域，必须一起清掉，否则会看到「已切领域但内容没换」。 */
   const selectDomain = useCallback((value: string) => {
     setProject(value)
@@ -192,8 +218,8 @@ export default function App() {
 
   const selectTab = (key: LeftTab) => {
     setTab(key)
-    // 「图谱」在中栏整幅展示；其余 Tab 都是「挑一页来看」的入口，顺便切回页面视图避免上下文错位
-    setCenterView(key === 'graph' ? 'graph' : 'page')
+    // 「图谱」「统计」在中栏整幅展示；其余 Tab 都是「挑一页来看」的入口，顺便切回页面视图避免上下文错位
+    setCenterView(key === 'graph' ? 'graph' : key === 'stats' ? 'stats' : 'page')
   }
 
   /** 领域新建/改名/删除之后：刷新列表，并把选中项落到刚操作的领域（删除则回落到第一个）。 */
@@ -218,6 +244,14 @@ export default function App() {
     if (graphError) return <p className="error-text">图谱加载失败：{graphError}</p>
     if (!graph || graph.nodes.length === 0) return <p className="empty">暂无图谱数据。</p>
     return ready(graph)
+  }
+
+  /** 统计的「加载中 / 失败」两态左右两栏共用；空数据由面板自己渲染更具体的空态。 */
+  const renderStats = (ready: (data: StatsData) => ReactNode) => {
+    if (statsLoading) return <p className="empty">正在统计…</p>
+    if (statsError) return <p className="error-text">统计加载失败：{statsError}</p>
+    if (!stats) return <p className="empty">暂无统计数据。</p>
+    return ready(stats)
   }
 
   const currentProject = projects.find((item) => item.name === project) ?? null
@@ -306,12 +340,15 @@ export default function App() {
                 <IngestPanel project={project} onChanged={loadPages} />
               ))}
             {tab === 'graph' && renderGraph((data) => <GraphNodeList graph={data} onOpen={openPage} />)}
+            {tab === 'stats' && renderStats((data) => <StatsRankList stats={data} onOpen={openPage} />)}
           </div>
         </aside>
 
         <section className="col col-center">
           {centerView === 'graph' ? (
             renderGraph((data) => <GraphCanvas graph={data} onOpen={openPage} />)
+          ) : centerView === 'stats' ? (
+            renderStats((data) => <DashboardPanel stats={data} />)
           ) : (
             <PageView
               page={page}

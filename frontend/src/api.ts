@@ -24,6 +24,7 @@ import {
   mockRetryResult,
   mockSearch,
   mockSources,
+  mockStats,
   mockUpdateProject,
   mockUploadResult,
 } from './mock'
@@ -142,6 +143,116 @@ export interface GraphEdge {
 export interface GraphData {
   nodes: GraphNode[]
   edges: GraphEdge[]
+}
+
+/* ------------------------------ 统计（Dashboard） ----------------------------- */
+
+export interface StatsTotals {
+  pages: number
+  links: number
+  sources: number
+  /** 零入链页面数：没有被任何页面引用的「孤岛」 */
+  orphans: number
+  /** 零出链页面数：不引用任何页面的「叶子」 */
+  sinks: number
+  /** 平均正文字数（字符） */
+  avgBodyChars: number
+}
+
+export interface StatsTopPage {
+  id: string
+  path: string
+  title: string | null
+  type: string | null
+  projectName?: string | null
+  inLinks: number
+  outLinks: number
+  bodyChars: number
+}
+
+export interface StatsTypeCount {
+  type: string
+  count: number
+}
+
+export interface StatsDocTypeCount {
+  docType: string
+  count: number
+}
+
+export interface StatsStatusCount {
+  status: string
+  count: number
+}
+
+export interface StatsJobStateCount {
+  state: string
+  count: number
+}
+
+export interface StatsProjectCount {
+  id: string
+  name: string
+  pages: number
+  sources: number
+}
+
+export interface StatsGrowthPoint {
+  /** YYYY-MM-DD（北京时间） */
+  day: string
+  count: number
+}
+
+export interface StatsTopSource {
+  id: string
+  path: string
+  docType: string | null
+  projectName?: string | null
+  pages: number
+}
+
+/** 来源的页面类型构成：一份来源产出了多少 concept / entity / 其他页面。 */
+export interface StatsConceptSource {
+  id: string
+  path: string
+  docType: string | null
+  projectName?: string | null
+  concept: number
+  entity: number
+  other: number
+  pages: number
+}
+
+/** 来源的知识被引用程度：它产出的所有页面累计收到多少入链。 */
+export interface StatsCitedSource {
+  id: string
+  path: string
+  docType: string | null
+  projectName?: string | null
+  inLinks: number
+  pages: number
+}
+
+/** 入链分布分桶：bucket 是区间标签（'0' / '1' / '2-3' / … / '32+'），后端已按区间升序返回。 */
+export interface StatsBucket {
+  bucket: string
+  count: number
+}
+
+export interface StatsData {
+  scope: { all: boolean; projects: Array<{ id: string; name: string }> }
+  totals: StatsTotals
+  topCited: StatsTopPage[]
+  byType: StatsTypeCount[]
+  byDocType: StatsDocTypeCount[]
+  bySourceStatus: StatsStatusCount[]
+  byJobState: StatsJobStateCount[]
+  byProject: StatsProjectCount[]
+  growth: StatsGrowthPoint[]
+  topSources: StatsTopSource[]
+  topConceptSources: StatsConceptSource[]
+  topCitedSources: StatsCitedSource[]
+  inLinkBuckets: StatsBucket[]
 }
 
 export interface SearchHit {
@@ -442,6 +553,15 @@ export function getGraph(project: string): Promise<GraphData> {
     apiUrl('/api/graph', { project }),
     { headers: { Accept: 'application/json' } },
     mockGraph,
+  )
+}
+
+/** 知识库统计：引用排名、类型/来源/任务分布、更新趋势等，供 Dashboard 展示。 */
+export function getStats(project: string): Promise<StatsData> {
+  return request(
+    apiUrl('/api/stats', { project }),
+    { headers: { Accept: 'application/json' } },
+    mockStats,
   )
 }
 
