@@ -983,6 +983,8 @@ a.link-button:hover {
   flex-direction: column;
   gap: 8px;
   height: 100%;
+  /* 图例绝对定位到画布左下角，需要这里的定位参照 */
+  position: relative;
 }
 
 .graph-head {
@@ -1153,6 +1155,53 @@ a.link-button:hover {
   height: 8px;
   margin-right: 6px;
   border-radius: 50%;
+}
+
+/* 画布图例：叠在画布左下角，半透明白底浮在图上。
+   容器 pointer-events:none 让拖拽/缩放穿透，只有下面的图例项自己接管点击 */
+.graph-legend {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  max-width: calc(100% - 20px);
+  padding: 5px 8px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+/* 图例项兼作类型开关：覆盖全局 button 的边框与底色，做得像一行细字而不是按钮 */
+.graph-legend-item {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+  white-space: nowrap;
+  pointer-events: auto;
+}
+
+.graph-legend-item:hover:not(:disabled) {
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.graph-legend-item.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 /* ---------------------------- 领域（分级） ---------------------------- */

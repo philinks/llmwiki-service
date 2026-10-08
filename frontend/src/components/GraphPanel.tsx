@@ -721,6 +721,8 @@ interface SceneProps {
   hovered: string | null
   highlighted: Set<string> | null
   transientIds: Set<string>
+  /** 图例点选的类型：非空时只画该类型的节点与「两端都可见」的边 */
+  typeFilter: string | null
   /** useState 的 setter，引用天然稳定 */
   onHover: (id: string | null) => void
   onOpen: (path: string, projectName?: string | null) => void
@@ -742,6 +744,7 @@ const GraphScene = memo(function GraphScene({
   hovered,
   highlighted,
   transientIds,
+  typeFilter,
   onHover,
   onOpen,
   downRef,
@@ -749,6 +752,26 @@ const GraphScene = memo(function GraphScene({
   const hoveredItem = hovered === null ? null : positions.get(hovered) ?? null
   const hoveredGroup = hoveredItem?.group ?? null
   const hoveredDomain = hoveredItem?.domain ?? null
+
+  /**
+   * 类型过滤是在渲染层做的，刻意不重跑 buildLayout：
+   * 力导向一旦重排，点个图例整张图就会重新洗牌，反而看不出「同一批点少了大半」。
+   * 位置沿用全量布局，只把其余类型节点连同它们的分组框一起隐藏。
+   */
+  const visibleIds = useMemo(() => {
+    if (typeFilter === null) return null
+    const set = new Set<string>()
+    for (const item of layout.placed) {
+      if (item.node.type === typeFilter) set.add(item.node.id)
+    }
+    return set
+  }, [layout, typeFilter])
+  /** 边只在「两端节点都还画着」时保留：单端可见的边会连向看不见的点，看着像断线 */
+  const edgeVisible = useCallback(
+    (edge: GraphEdge) =>
+      visibleIds === null || (visibleIds.has(edge.from) && visibleIds.has(edge.to)),
+    [visibleIds],
+  )
 
   const tone = (id: string) => (highlighted === null ? '' : highlighted.has(id) ? ' is-active' : ' is-dim')
   const clusterTone = (key: string) =>
@@ -759,39 +782,52 @@ const GraphScene = memo(function GraphScene({
   const showLabel = (id: string) => layout.labeledIds.has(id) || transientIds.has(id)
   /** 悬停才冒出来的标签不可命中：鼠标扫过时不会被它抢走 hover，也不会压着圆点抢点击 */
   const isFloatLabel = (id: string) => !layout.labeledIds.has(id) && id !== hovered
+  /** 实际要画的节点：无过滤时就是全量，有过滤时只留该类型 */
+  const visibleNodes =
+    visibleIds === null ? layout.placed : layout.placed.filter((item) => visibleIds.has(item.node.id))
 
   // 悬停时：底图整条淡化，与该节点相连的边另画一条高亮路径压在上面（等价于原来逐条换 class）
-  const baseEdges = useMemo(() => edgePathOf(edges, positions), [edges, positions])
+  const baseEdges = useMemo(
+    () => edgePathOf(edges, positions, edgeVisible),
+    [edges, positions, edgeVisible],
+  )
   const activeEdges = useMemo(
     () =>
       hovered === null
         ? ''
-        : edgePathOf(edges, positions, (edge) => edge.from === hovered || edge.to === hovered),
-    [edges, positions, hovered],
+        : edgePathOf(
+            edges,
+            positions,
+            (edge) => (edge.from === hovered || edge.to === hovered) && edgeVisible(edge),
+          ),
+    [edges, positions, hovered, edgeVisible],
   )
 
   return (
     <>
-      {/* 领域框先画：来源框与节点都压在它上面，两级层次才看得出来 */}
-      {layout.domains.map((cluster) =>
-        cluster.path ? (
-          <path
-            key={`dhull-${cluster.key}`}
-            className={`graph-domain${domainTone(cluster.key)}`}
-            d={cluster.path}
-          />
-        ) : null,
-      )}
+      {/* 领域框先画：来源框与节点都压在它上面，两级层次才看得出来。
+          类型过滤时整批隐藏：框的几何是按全量成员算出来的，留着会圈住一堆看不见的点 */}
+      {visibleIds === null &&
+        layout.domains.map((cluster) =>
+          cluster.path ? (
+            <path
+              key={`dhull-${cluster.key}`}
+              className={`graph-domain${domainTone(cluster.key)}`}
+              d={cluster.path}
+            />
+          ) : null,
+        )}
 
-      {layout.clusters.map((cluster) =>
-        cluster.path ? (
-          <path
-            key={`hull-${cluster.key}`}
-            className={`graph-cluster${clusterTone(cluster.key)}`}
-            d={cluster.path}
-          />
-        ) : null,
-      )}
+      {visibleIds === null &&
+        layout.clusters.map((cluster) =>
+          cluster.path ? (
+            <path
+              key={`hull-${cluster.key}`}
+              className={`graph-cluster${clusterTone(cluster.key)}`}
+              d={cluster.path}
+            />
+          ) : null,
+        )}
 
       {baseEdges && (
         <path className={`graph-edge${highlighted === null ? '' : ' is-dim'}`} d={baseEdges} />
@@ -800,7 +836,7 @@ const GraphScene = memo(function GraphScene({
 
       {/* 每个节点一个 <g>：标签与圆点同组，鼠标在两者之间移动不会触发
           mouseleave/mouseenter 抖动；组内先画标签后画圆点，圆点永远压在标签上方 */}
-      {layout.placed.map(({ node, x, y, r }) => (
+      {visibleNodes.map(({ node, x, y, r }) => (
         <g
           key={node.id}
           className={`graph-node${tone(node.id)}`}
@@ -844,35 +880,37 @@ const GraphScene = memo(function GraphScene({
       {/* 簇名与领域名画在节点之后（压在最上层）：节点圆的白色描边会把压在它下面的文字切碎，
           所以标签必须最后画，靠 CSS 的 paint-order: stroke 白描边底保证「文字盖圆点」时依然清晰；
           同时 CSS 里把 pointer-events 设为 none，避免标签抢走节点的悬停与点击。 */}
-      {layout.clusters.map((cluster) => {
-        // 常显的簇名已经做过互斥避让；其余簇（112 个来源簇里的大多数）靠悬停时临时显示
-        if (!layout.clusterLabelIds.has(cluster.key) && clusterTone(cluster.key) !== ' is-active')
-          return null
-        return (
+      {visibleIds === null &&
+        layout.clusters.map((cluster) => {
+          // 常显的簇名已经做过互斥避让；其余簇（112 个来源簇里的大多数）靠悬停时临时显示
+          if (!layout.clusterLabelIds.has(cluster.key) && clusterTone(cluster.key) !== ' is-active')
+            return null
+          return (
+            <text
+              key={`hull-label-${cluster.key}`}
+              className={`graph-cluster-label${clusterTone(cluster.key)}`}
+              x={cluster.labelX}
+              y={cluster.labelY}
+              textAnchor="middle"
+            >
+              {cluster.label}（{cluster.size}）
+            </text>
+          )
+        })}
+
+      {/* 领域名压在最上层，字号更大，作为「这是哪个知识领域」的锚点 */}
+      {visibleIds === null &&
+        layout.domains.map((cluster) => (
           <text
-            key={`hull-label-${cluster.key}`}
-            className={`graph-cluster-label${clusterTone(cluster.key)}`}
+            key={`domain-label-${cluster.key}`}
+            className={`graph-domain-label${domainTone(cluster.key)}`}
             x={cluster.labelX}
             y={cluster.labelY}
             textAnchor="middle"
           >
             {cluster.label}（{cluster.size}）
           </text>
-        )
-      })}
-
-      {/* 领域名压在最上层，字号更大，作为「这是哪个知识领域」的锚点 */}
-      {layout.domains.map((cluster) => (
-        <text
-          key={`domain-label-${cluster.key}`}
-          className={`graph-domain-label${domainTone(cluster.key)}`}
-          x={cluster.labelX}
-          y={cluster.labelY}
-          textAnchor="middle"
-        >
-          {cluster.label}（{cluster.size}）
-        </text>
-      ))}
+        ))}
     </>
   )
 })
@@ -887,6 +925,8 @@ export function GraphCanvas({
   onOpen: (path: string, projectName?: string | null) => void
 }) {
   const [hovered, setHovered] = useState<string | null>(null)
+  /** 图例点选的节点类型：null 表示不过滤。只影响渲染，不触发重新布局 */
+  const [typeFilter, setTypeFilter] = useState<string | null>(null)
   const [view, setView] = useState({ k: 1, x: 0, y: 0 })
   const [panning, setPanning] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
@@ -901,6 +941,12 @@ export function GraphCanvas({
   const positions = useMemo(
     () => new Map(layout.placed.map((item) => [item.node.id, item])),
     [layout],
+  )
+  // 过滤后还剩几个节点：头部给个数字，避免用户以为图例点坏了
+  const filteredCount = useMemo(
+    () =>
+      typeFilter === null ? 0 : layout.placed.filter((item) => item.node.type === typeFilter).length,
+    [layout, typeFilter],
   )
 
   // 边比节点多得多（真实数据 71 节点 393 条边），单靠放大仍难辨：
@@ -1046,6 +1092,7 @@ export function GraphCanvas({
           <span className="muted">
             {graph.nodes.length} 个节点 · {graph.edges.length} 条边 · {layout.clusters.length} 个来源簇
             {layout.domains.length > 0 ? ` · ${layout.domains.length} 个领域` : ''}
+            {typeFilter !== null ? ` · 仅显示「${labelOf(typeFilter)}」${filteredCount} 个` : ''}
           </span>
           <span className="graph-hover muted">
             {hoveredItem
@@ -1110,12 +1157,35 @@ export function GraphCanvas({
             hovered={hovered}
             highlighted={highlighted}
             transientIds={transientIds}
+            typeFilter={typeFilter}
             onHover={setHovered}
             onOpen={onOpen}
             downRef={downRef}
           />
         </g>
       </svg>
+
+      {/* 画布图例：颜色 → 节点类型，同时兼作类型开关。
+          点一项只看该类型，再点一次恢复全部；容器其余部分不挡画布拖动/缩放（见 CSS） */}
+      <div className="graph-legend">
+        {Object.entries(TYPE_LABELS).map(([type, label]) => (
+          <button
+            type="button"
+            key={type}
+            className={`graph-legend-item${typeFilter === type ? ' is-active' : ''}`}
+            aria-pressed={typeFilter === type}
+            title={typeFilter === type ? '显示全部类型' : `只看「${label}」`}
+            onClick={() => {
+              // 过滤后原来的悬停节点可能已被隐藏，顺手清掉，免得头部还挂着它的信息
+              setHovered(null)
+              setTypeFilter((prev) => (prev === type ? null : type))
+            }}
+          >
+            <span className="legend-dot" style={{ background: colorOf(type) }} />
+            {label}
+          </button>
+        ))}
+      </div>
     </div>
   )
 }
