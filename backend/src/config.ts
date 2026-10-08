@@ -48,6 +48,13 @@ export interface ApiConfig {
   auth: string;
 }
 
+export interface NotifyConfig {
+  /** 钉钉自定义机器人 webhook（含 access_token）。 */
+  dingtalkWebhook: string;
+  /** 加签密钥（SEC 开头）；留空表示该机器人只用 IP 白名单。 */
+  dingtalkSecret: string;
+}
+
 export interface AppConfig {
   configDir: string;
   dbDsn: string;
@@ -56,6 +63,7 @@ export interface AppConfig {
   ingest: IngestConfig;
   search: SearchConfig;
   api: ApiConfig;
+  notify: NotifyConfig;
 }
 
 function readSection<T extends object>(configDir: string, name: string): Partial<T> {
@@ -127,6 +135,11 @@ export function loadConfig(): AppConfig {
     api: {
       port: Number(api.port ?? env.PORT ?? 8080),
       auth: api.auth ?? 'none',
+    },
+    // 钉钉机器人凭据只走 Secret 注入的 env，不落 ConfigMap
+    notify: {
+      dingtalkWebhook: env.DINGTALK_WEBHOOK ?? '',
+      dingtalkSecret: env.DINGTALK_SECRET ?? '',
     },
   };
 }

@@ -1,0 +1,90 @@
+# 每日知识简报：统计某一天新增的来源与页面，用 LLM 写一段导读，推送到钉钉群。
+# 详见 backend/src/worker/briefing.ts。
+#
+# 统计口径：默认统计「昨天」整个自然日（以 sources.created_at 归日，再反查产出的页面）；
+# 不用 wiki_pages.updated_at —— 重导会整页重写并刷新它，会把「改写」误算成「新增」。
+# 要改成「当天 00:00 至触发时刻」，把 briefing.ts 里 defaultDate 换成 cnToday() 即可。
+#
+# 排在所有维护任务之后（03:00 图谱重建 / 03:30 灰链修复 / 04:00 备份与周日归并），
+# 09:00 发出，保证简报里的「昨天」已经落定。整个任务只读数据库，不碰 wiki 目录。
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: knowledge-briefing
+  labels:
+    app.kubernetes.io/name: llmwiki-briefing
+    app.kubernetes.io/component: notify
+spec:
+  # 显式声明时区（k8s 1.27+ 稳定支持）：这样不用再把 09:00 换算成 01:00 UTC
+  timeZone: "Asia/Shanghai"
+  schedule: "0 9 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  # 错过触发点后最多补跑 2 小时（例如集群刚重启），超过就等第二天，避免补发一堆过期简报
+  startingDeadlineSeconds: 7200
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      # 只读库 + 一次短 LLM 调用，正常几秒内结束；给足余量防上游抖动
+      activeDeadlineSeconds: 900
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: llmwiki-briefing
+        spec:
+          restartPolicy: Never
+          imagePullSecrets:
+            - name: harbor-registry-https
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            fsGroup: 1000
+          containers:
+            - name: briefing
+              image: 192.168.2.78:30443/llmwiki/backend:0.1.0
+              # 必须 Always：复用同一 tag 反复覆盖推送时，节点缓存会导致新旧内容不一致，详见 40-frontend.yaml
+              imagePullPolicy: Always
+              command: ["node", "dist/worker/briefing.js", "--all"]
+              env:
+                - name: NODE_ENV
+                  value: production
+                - name: CONFIG_DIR
+                  value: /etc/llmwiki
+                - name: DB_DSN
+                  valueFrom:
+                    secretKeyRef:
+                      name: llmwiki-secret
+                      key: DB_DSN
+                - name: LLM_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: llmwiki-secret
+                      key: LLM_API_KEY
+                # 钉钉自定义机器人（加签方式）：webhook 含 access_token，secret 是 SEC 开头的密钥
+                - name: DINGTALK_WEBHOOK
+                  valueFrom:
+                    secretKeyRef:
+                      name: llmwiki-secret
+                      key: DINGTALK_WEBHOOK
+                - name: DINGTALK_SECRET
+                  valueFrom:
+                    secretKeyRef:
+                      name: llmwiki-secret
+                      key: DINGTALK_SECRET
+              volumeMounts:
+                # 只需要 llm-config.yaml（LLM 连接信息），不挂 /data：本任务不读磁盘文件
+                - name: config
+                  mountPath: /etc/llmwiki
+                  readOnly: true
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
+          volumes:
+            - name: config
+              configMap:
+                name: llmwiki-config

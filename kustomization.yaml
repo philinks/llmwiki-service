@@ -23,6 +23,8 @@ resources:
   - deploy/k8s/62-cronjob-merge.yaml
   # 备份 CronJob：需先建好 Secret llmwiki-backup-secret（备份机私钥）与 llmwiki-secret 里的 REDIS_URL
   - deploy/k8s/63-cronjob-backup.yaml
+  # 知识简报 CronJob：需先在 Secret llmwiki-secret 里补 DINGTALK_WEBHOOK / DINGTALK_SECRET
+  - deploy/k8s/64-cronjob-briefing.yaml
 
 configMapGenerator:
   # PostgreSQL 首次初始化时执行 /docker-entrypoint-initdb.d/schema.sql
