@@ -7,7 +7,7 @@ import { load as parseYaml } from 'js-yaml';
  * CONFIG_DIR（默认 /etc/llmwiki）下：
  *   - llm-config.yaml  → LLM 连接信息
  *   - storage          → raw_root / wiki_root / schema_root
- *   - ingest           → concurrency / retry_max / incremental_cache / poll_interval_ms
+ *   - ingest           → concurrency / retry_max / incremental_cache / poll_interval_ms / llm_probe_interval_ms
  *   - search           → mode / vector
  *   - api              → port / auth
  * 后四个键在 ConfigMap 中是无扩展名的文件，因此同时尝试 `<name>` 与 `<name>.yaml`。
@@ -36,6 +36,11 @@ export interface IngestConfig {
   retryMax: number;
   incrementalCache: boolean;
   pollIntervalMs: number;
+  /**
+   * LLM 不可达时，worker 探测推理服务的间隔（毫秒）。
+   * 不可达期间 worker 会停止认领任务、按此间隔重探，避免把整批 pending 打成 failed。
+   */
+  llmProbeIntervalMs: number;
 }
 
 export interface SearchConfig {
@@ -100,6 +105,7 @@ export function loadConfig(): AppConfig {
     retry_max: number;
     incremental_cache: boolean;
     poll_interval_ms: number;
+    llm_probe_interval_ms: number;
   }>(configDir, 'ingest');
   const search = readSection<{ mode: string; vector: boolean }>(configDir, 'search');
   const api = readSection<{ port: number; auth: string }>(configDir, 'api');
@@ -127,6 +133,7 @@ export function loadConfig(): AppConfig {
       retryMax: Number(ingest.retry_max ?? 3),
       incrementalCache: ingest.incremental_cache ?? true,
       pollIntervalMs: Number(ingest.poll_interval_ms ?? 2000),
+      llmProbeIntervalMs: Number(ingest.llm_probe_interval_ms ?? 30000),
     },
     search: {
       mode: search.mode ?? 'keyword+graph',

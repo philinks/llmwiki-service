@@ -10,14 +10,16 @@ data:
   # 注意该模型是「推理模型」：会先流式输出思考过程再输出正文，因此：
   #   - 客户端必须走流式（本服务所有 LLM 调用均为流式），非流式请求在思考期收不到任何字节，
   #     会被 undici 默认 bodyTimeout(300s) 掐断，报出误导性的 "fetch failed"；
-  #   - max_tokens 要留足，思考过程同样消耗输出预算；timeout_sec 覆盖单步最长耗时（实测 step 2 约 176~225s）。
+  #   - max_tokens 要留足，思考过程同样消耗输出预算；timeout_sec 覆盖单步最长耗时。
+  #     实测解码吞吐约 35 tok/s：整篇生成（旧方案）32768 tokens 需 ~936s，超过原来的 900s 而必然超时；
+  #     现已改为「一次生成一页」（max_tokens 12288，单页约 350s），此处 timeout_sec 留 1800s 作为上限兜底。
   llm-config.yaml: |
     provider: openai-compat
     base_url: http://qwen38-27c-lb.acc-nms-inference.svc.cluster.local/v1
     chat_model: Qwen3.8-27B
     ingest_model: Qwen3.8-27B   # 可单独路由到更便宜的模型
     stream: true                 # 必须保持 true，理由见上
-    timeout_sec: 900
+    timeout_sec: 1800
     max_tokens: 32768
 
   # ---- 存储：raw / wiki / schema 均位于 RWX PV ----
@@ -27,11 +29,14 @@ data:
     schema_root: /data/schema
 
   # ---- Ingest：串行队列 + 增量缓存 ----
+  # llm_probe_interval_ms：LLM 不可达时的重探间隔。不可达期间 worker 停止认领任务（job 留在
+  # pending、不消耗 retries），按此间隔探测推理服务，恢复后自动继续消费。
   ingest: |
     concurrency: 1
     retry_max: 3
     incremental_cache: true
     poll_interval_ms: 2000
+    llm_probe_interval_ms: 30000
 
   # ---- 检索：第一版仅关键词 + 图谱，不做向量 ----
   search: |

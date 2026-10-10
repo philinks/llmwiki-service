@@ -16,7 +16,7 @@ import {
 } from './pageIdentity';
 import {
   buildAnalyzePrompt,
-  buildGeneratePrompt,
+  buildGeneratePagePrompt,
   parseAnalysisJson,
   type Analysis,
   type CandidateImage,
@@ -48,6 +48,13 @@ import {
 
 /** 页数上限：一次 ingest 生成过多页通常是 LLM 跑偏，限制数量避免刷爆 wiki 与 LLM 配额。 */
 const MAX_PAGES_PER_JOB = 50;
+
+/**
+ * 第 2 步单页生成的最大输出预算。
+ * 实测解码吞吐约 35 tok/s，12288 tokens ≈ 350s，远低于 llm-config 的 timeout_sec；
+ * 单页正常只有几百字，这个预算足够容纳长页 + frontmatter，不会像整篇生成那样被截断。
+ */
+const GENERATE_PAGE_MAX_TOKENS = 12288;
 
 const log = createLogger({ mod: 'worker', sub: 'ingest' });
 
@@ -220,7 +227,10 @@ export async function processJob(job: ClaimedJob): Promise<void> {
   }
   jobLog.info('images placed', { candidates: candidates.length, placed: placed.length });
 
-  // ---- 40 第 2 步 CoT：生成多页 Markdown（注入候选页清单 + 待改写页全文） ----
+  // ---- 40 第 2 步 CoT：逐页生成 Markdown（注入候选页清单 + 待改写页全文） ----
+  // 刻意「一次 LLM 调用只生成一页」而不是一次生成整篇：整篇生成时输出长度随页数线性增长，
+  // 页数一多必然撞上 max_tokens 上限、单次耗时也超过 timeout_sec（实测 ≥6 页的文档全部超时失败）。
+  // 逐页调用后单次输出与耗时都可控，进度也能按页细化。
   await markProgress(job.id, 40, 'step 2/2: generating wiki pages');
   // 要改写的既有页必须把「现有全文」交给 LLM：只给路径等于让它整页覆盖，
   // 旧来源的素材会在第二次 ingest 时被抹掉（upsert 是 SET body = EXCLUDED.body）。
@@ -229,13 +239,35 @@ export async function processJob(job: ClaimedJob): Promise<void> {
     .map((p) => p.path);
   const existingBodies = await loadPageBodies(source.project_id, rewritePaths);
   jobLog.info('pages to rewrite', { requested: rewritePaths.length, loaded: existingBodies.length });
-  const generated = await llm.chat(
-    buildGeneratePrompt(text, analysis, pageCandidates, existingBodies, placed),
-    {
-      model: cfg.llm.ingestModel,
-      thinking: false,
-    },
-  );
+
+  const targets = analysis.suggested_pages;
+  const generatedParts: string[] = [];
+  for (const [i, target] of targets.entries()) {
+    // 进度从 40 一路走到 60（每页均分这 20 个百分点），与后面的 60 parseFileBlocks 无缝衔接
+    await markProgress(
+      job.id,
+      40 + Math.round(((i + 1) / targets.length) * 20),
+      `step 2/2: generating page ${i + 1}/${targets.length}`,
+    );
+    const part = await llm.chat(
+      buildGeneratePagePrompt(
+        text,
+        analysis,
+        target,
+        pageCandidates,
+        existingBodies.filter((b) => b.path === target.path),
+        placed.filter((img) => img.pagePath === target.path),
+      ),
+      {
+        model: cfg.llm.ingestModel,
+        thinking: false,
+        maxTokens: GENERATE_PAGE_MAX_TOKENS,
+      },
+    );
+    generatedParts.push(part);
+  }
+  jobLog.info('step 2 done', { pages: targets.length });
+  const generated = generatedParts.join('\n\n');
 
   // ---- 60 防御性解析 LLM 输出的文件块 ----
   await markProgress(job.id, 60, 'parsing generated file blocks');

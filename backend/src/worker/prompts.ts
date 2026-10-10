@@ -210,16 +210,24 @@ function existingBodyLines(pages: Array<{ path: string; title: string | null; bo
     .join('\n\n');
 }
 
-export function buildGeneratePrompt(
+/**
+ * 单页生成提示词：第 2 步改为「逐页调用」而不是一次生成整篇。
+ *
+ * 原因（实测）：一次生成整篇时输出长度随页数线性增长，必然撞上 max_tokens 上限，
+ * 单次耗时也随之超过 timeout_sec —— 6 页以上的文档一律在 900s 被砍断、job 从头重跑。
+ * 拆成一次一页后，单次输出与耗时都可控，且单页失败的重试代价也从「整篇重来」降到「一页重来」。
+ */
+export function buildGeneratePagePrompt(
   docText: string,
   analysis: Analysis,
+  page: SuggestedPage,
   candidates: PageCandidate[],
   existingBodies: Array<{ path: string; title: string | null; body: string }> = [],
   images: PlacedImage[] = [],
 ): ChatMessage[] {
   const system = [
-    '你是「LLM Wiki」知识库编译器。你的任务是根据分析结果，生成或更新 wiki 的 Markdown 页面。',
-    '输出必须是「文件块」序列，格式严格如下（每页一个块，块之间不要写任何其它文字）：',
+    '你是「LLM Wiki」知识库编译器。你的任务是根据分析结果，生成或更新 wiki 的「一个」Markdown 页面。',
+    '输出必须是「文件块」格式，且只输出这一个块（块外不要写任何其它文字）：',
     '',
     '---BEGIN FILE: <相对路径>.md---',
     '---',
@@ -242,15 +250,20 @@ export function buildGeneratePrompt(
     '【本来源的结构化分析（第 1 步 CoT 结果）】',
     JSON.stringify(analysis, null, 2),
     '',
-    '【待改写页的现有正文（对应 analysis.suggested_pages 里 action=existing 的页面）】',
+    '【本次要生成的页面（只生成这一页）】',
+    `- path: ${page.path}`,
+    `- action: ${page.action}（existing=改写既有页，new=新建页）`,
+    `- type: ${page.type}`,
+    `- title: ${page.title || '（未给出，沿用既有页标题）'}`,
+    '',
+    '【待改写页的现有正文（action=existing 时提供）】',
     existingBodyLines(existingBodies),
     '',
     '【输出要求】',
-    '1. 只输出「本来源的结构化分析」里 suggested_pages 列出的页面，一个不多一个不少：',
-    '   action=existing 的页面必须用它给出的 path 原样输出（那是在改写既有页）；',
-    '   action=new 的页面用拟定路径，且不得与上面「已有页面」中任何一页讲同一个主题。',
-    '   绝不要因为「想换个更细的标题」而另建一页 —— 同名主题的细化内容写进既有页的对应小节。',
-    '2. 每页正文必须以 YAML frontmatter 开头，至少包含 type / title / tags / source 四个字段；'
+    '1. 只输出「本次要生成的页面」这一个文件块，path 逐字照抄上面的 path：',
+    '   action=existing 时那是在改写既有页，必须原样使用其 path；action=new 时不要改动拟定路径。',
+    '   一个块也不多、一个块也不少，绝不要顺带输出其它页面的块。',
+    '2. 正文必须以 YAML frontmatter 开头，至少包含 type / title / tags / source 四个字段；'
       + '同一主题的其它叫法（英文缩写/别称/型号写法）写进 aliases 数组，'
       + '这样 [[CPO]] 这类链接与检索才能落到这页。',
     '3. action=existing 的页面：上面给了它的现有正文，改写时必须保留其中仍然正确的信息'
@@ -258,16 +271,15 @@ export function buildGeneratePrompt(
     '4. 正文互链只允许指向上面「已有 wiki 页面清单」里确实存在的页面：'
       + '用 [[path]]（路径与清单里的写法完全一致）或 [[页面标题]]。'
       + '清单里没有的概念、机构、产品等，一律写成纯文本，不要加 [[ ]] —— '
-      + '指向不存在页面的链接在前端只会显示为灰色死链，是必须避免的缺陷。'
-      + '若本文确实需要某个清单外的概念，请把它加进 suggested_pages（action=new）后再链接。',
+      + '指向不存在页面的链接在前端只会显示为灰色死链，是必须避免的缺陷。',
     '5. 与既有页面内容矛盾之处，用 `> [!warning] 冲突` 引用块在正文中指出冲突双方，交由人工审核。',
     '6. 正文里不要出现 ---END FILE--- 字样（除非它出现在 ``` 代码围栏内部）；'
       + '否则会被当成块结束标记，导致页面被截断。',
-    '7. 只输出文件块，不要输出任何块外说明、问候或总结。',
-    '8. 下面列出的插图必须被插入：图片路径逐字照抄，不得改写、不得编造清单之外的图片路径；'
+    '7. 只输出这一个文件块，不要输出任何块外说明、问候或总结；也不要输出其它页面的块。',
+    '8. 下面为该页列出的插图必须被插入：图片路径逐字照抄，不得改写、不得编造清单之外的图片路径；'
       + '图片单独成行、前后各留一个空行，同一张图只插入一次。',
     '',
-    '【本来源的插图】',
+    '【本页的插图】',
     placedImageLines(images),
     '',
     '【原始文档】',

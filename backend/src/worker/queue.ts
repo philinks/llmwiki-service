@@ -126,6 +126,22 @@ export async function markRetry(
 }
 
 /**
+ * LLM 不可达时的「等待」收尾：把 job 退回 pending，但**不递增 retries**。
+ *
+ * 与 markRetry 的区别正是用户要求的那条语义：推理服务停机不是这条任务自己的错，
+ * 消耗重试次数会让整批任务在 LLM 恢复前就被判成 failed 而永久搁置。
+ * 这里只写 message（前端可见「等待 LLM 恢复」），不清 error，保留上一次真实失败的信息。
+ */
+export async function markWaitingForLlm(jobId: string, message: string): Promise<void> {
+  await query(
+    `UPDATE ingest_jobs
+        SET state = 'pending', progress = 0, message = $2, updated_at = now()
+      WHERE id = $1`,
+    [jobId, message.slice(0, 500)],
+  );
+}
+
+/**
  * 崩溃恢复：上次进程被 kill 时会有 job 卡在 running（DB 队列不会自己回收），
  * 这里统一置回 pending，由后续轮询重新消费。返回被恢复的条数。
  */

@@ -73,6 +73,28 @@ export class LlmClient {
   }
 
   /**
+   * 探测推理服务是否可达（worker 的「LLM 闸门」用）。
+   *
+   * 刻意用极短超时（默认 5s）且只看 HTTP 层：LLM 停服时这里会立刻拿到
+   * ECONNREFUSED / 连接超时，从而让 worker 停下认领任务、避免把整批 job 打成失败。
+   * 探测失败不抛错、只返回 false —— 它是控制信号，不是业务调用。
+   */
+  async ping(timeoutMs = 5000): Promise<boolean> {
+    try {
+      const res = await fetch(`${this.cfg.baseUrl}/models`, {
+        headers: this.headers(),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.ok) return true;
+      // 5xx 说明服务本身异常（进程在但模型没就绪/网关报错），同样视为不可用；
+      // 4xx 是鉴权/路由问题，不是「不可达」，仍返回 true 让 job 去暴露真实错误。
+      return res.status < 500;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * 补全并返回完整文本，用于 ingest 的两步 CoT（需要完整 JSON / 完整文件块）。
    *
    * 这里**默认走流式再在本地拼接**，而不是发 stream: false，原因是实测踩到的坑：
@@ -196,4 +218,28 @@ let client: LlmClient | null = null;
 export function getLlmClient(): LlmClient {
   if (!client) client = new LlmClient();
   return client;
+}
+
+/**
+ * 判断一个错误是否属于「LLM 不可达」（连不上/服务端 5xx），而不是「这次任务本身有问题」。
+ *
+ * 用途：worker 据此把 job 退回 pending 且**不递增 retries**，避免推理服务停机时
+ * 把整批任务逐条打成 failed（等 LLM 恢复后却已无人可重试）。
+ *
+ * 关键区分：超时/主动中断（TimeoutError、AbortError、"aborted due to timeout"、body 超时）
+ * **不算**不可达 —— 那是单次任务太长导致的，仍走原有重试计数逻辑，否则会无限重跑同一条长任务。
+ */
+export function isLlmUnavailableError(err: unknown): boolean {
+  const e = err as { message?: string; code?: string; cause?: { message?: string; code?: string } };
+  const text = [e?.message, e?.code, e?.cause?.message, e?.cause?.code]
+    .filter((v): v is string => typeof v === 'string' && v !== '')
+    .join(' ');
+  // 注意只排除「我们自己设的整次调用超时」（AbortSignal.timeout → TimeoutError/aborted due to timeout）
+  // 与 undici 的 body 超时；undici 的「连接超时」（UND_ERR_CONNECT_TIMEOUT）属于不可达，不能排除。
+  if (/aborted due to timeout|TimeoutError|AbortError|BODY_TIMEOUT/i.test(text)) return false;
+  if (/fetch failed|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|socket hang up/i.test(text)) {
+    return true;
+  }
+  // 网关/上游 5xx：进程在但推理服务不可用，同样按「不可达」处理
+  return /LLM (?:stream|request) failed: 5\d\d/.test(text);
 }
