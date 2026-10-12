@@ -1528,9 +1528,41 @@ a.link-button:hover {
   gap: 4px;
 }
 
+/* 绘图区：左侧纵轴 + 柱子 */
+.growth-plot {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+/* 纵轴刻度：用绝对定位贴合网格线（.growth-chart 高度固定 150px，与 viewBox 高度一致，纵向 1 单位 = 1px） */
+.growth-y-axis {
+  position: relative;
+  flex: none;
+  width: 28px;
+  font-size: 11px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.growth-y-axis span {
+  position: absolute;
+  right: 0;
+  transform: translateY(-50%);
+  line-height: 1;
+}
+
+/* 刻度网格线：让左侧数字与柱子高度对得上 */
+.growth-grid {
+  stroke: var(--border);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
 .growth-chart {
   display: block;
-  width: 100%;
+  flex: 1 1 0;
+  min-width: 0;
   height: 150px;
   background: var(--bg);
   border: 1px solid var(--border);
@@ -1550,6 +1582,8 @@ a.link-button:hover {
   display: flex;
   justify-content: space-between;
   gap: 12px;
+  /* 与绘图区左边界对齐（纵轴 28px + 间距 6px） */
+  padding-left: 34px;
   font-size: 12px;
 }
 

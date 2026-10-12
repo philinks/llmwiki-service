@@ -118,7 +118,12 @@ function fillDays(points: StatsGrowthPoint[]): StatsGrowthPoint[] {
   return out
 }
 
-/** 近 N 天更新趋势：纵向柱状，SVG 画柱子，日期用 HTML 文本（SVG 里的文字会被非等比缩放拉变形）。 */
+/** 纵轴刻度：峰值 / 中值 / 0，去重后从大到小（峰值为 1 时就只剩 1 和 0）。 */
+function yTicks(max: number): number[] {
+  return [...new Set([max, Math.round(max / 2), 0])].sort((a, b) => b - a)
+}
+
+/** 近 N 天更新趋势：纵向柱状，SVG 画柱子，日期与刻度用 HTML 文本（SVG 里的文字会被非等比缩放拉变形）。 */
 function GrowthChart({ points }: { points: StatsGrowthPoint[] }) {
   const days = useMemo(() => fillDays(points), [points])
   if (points.length === 0) return <p className="empty">最近 30 天没有页面更新记录。</p>
@@ -130,33 +135,58 @@ function GrowthChart({ points }: { points: StatsGrowthPoint[] }) {
   const slot = W / days.length
   const barW = Math.max(3, slot * 0.7)
   const max = Math.max(1, ...days.map((point) => point.count))
+  const ticks = yTicks(max)
+  // viewBox 高度与 .growth-chart 的 CSS 高度同为 150px，纵向 1 单位 = 1px，
+  // 因此纵轴刻度可以直接按「数值 → 像素」换算定位，不必在 SVG 里写会被拉变形的文字。
+  const tickY = (value: number) => PAD_TOP + PLOT_H * (1 - value / max)
 
   return (
     <div className="growth">
-      <svg
-        className="growth-chart"
-        viewBox={`0 0 ${W} ${H}`}
-        preserveAspectRatio="none"
-        role="img"
-        aria-label="近 30 天页面更新趋势"
-      >
-        {days.map((point, index) => {
-          const height = (point.count / max) * PLOT_H
-          return (
-            <rect
-              key={point.day}
-              className="growth-bar"
-              x={index * slot + (slot - barW) / 2}
-              y={PAD_TOP + PLOT_H - height}
-              width={barW}
-              height={Math.max(height, 1)}
-              rx={1.5}
-            >
-              <title>{`${point.day}：${point.count} 页`}</title>
-            </rect>
-          )
-        })}
-      </svg>
+      <div className="growth-plot">
+        <div className="growth-y-axis muted" style={{ height: H }}>
+          {ticks.map((value) => (
+            <span key={value} style={{ top: tickY(value) }}>
+              {value}
+            </span>
+          ))}
+        </div>
+        <svg
+          className="growth-chart"
+          viewBox={`0 0 ${W} ${H}`}
+          preserveAspectRatio="none"
+          role="img"
+          aria-label="近 30 天页面更新趋势"
+        >
+          {/* 刻度网格线：让左侧数字与柱子高度对得上 */}
+          {ticks.map((value) => (
+            <line
+              key={`grid-${value}`}
+              className="growth-grid"
+              x1={0}
+              x2={W}
+              y1={tickY(value)}
+              y2={tickY(value)}
+              vectorEffect="non-scaling-stroke"
+            />
+          ))}
+          {days.map((point, index) => {
+            const height = (point.count / max) * PLOT_H
+            return (
+              <rect
+                key={point.day}
+                className="growth-bar"
+                x={index * slot + (slot - barW) / 2}
+                y={PAD_TOP + PLOT_H - height}
+                width={barW}
+                height={Math.max(height, 1)}
+                rx={1.5}
+              >
+                <title>{`${point.day}：${point.count} 页`}</title>
+              </rect>
+            )
+          })}
+        </svg>
+      </div>
       <div className="growth-axis muted">
         <span>{days[0].day}</span>
         <span>
