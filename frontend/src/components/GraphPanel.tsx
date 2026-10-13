@@ -77,6 +77,36 @@ function shorten(text: string, max: number): string {
 
 const titleOf = (node: GraphNode) => node.title || node.path
 
+/** 搜索命中时最多在图上直接显示多少个名字：命中上百个时全标名字会糊成一片，其余靠高亮看位置。 */
+const MAX_SEARCH_LABELS = 60
+
+/**
+ * 模糊匹配打分，返回 null 表示不匹配。
+ *   1) 连续子串命中（「光模」→「光模块」）：位置越靠前、名字越短得分越高，完全相等再加一档；
+ *   2) 否则按子序列命中（「硅光模」→「硅光子模块」）：查询字符须按原顺序出现，跳字越多扣分越多。
+ * 只用小写化做归一，中文不受影响；不做拼音/编辑距离，够用且不会把无关节点也拉进来。
+ */
+function fuzzyScore(text: string, needle: string): number | null {
+  const hay = text.toLowerCase()
+  const hit = hay.indexOf(needle)
+  if (hit >= 0) {
+    return 1000 - hit * 2 - Math.min(300, hay.length) + (hay === needle ? 500 : 0)
+  }
+  let matched = 0
+  let first = -1
+  let gap = 0
+  for (let i = 0; i < hay.length && matched < needle.length; i += 1) {
+    if (hay[i] === needle[matched]) {
+      if (first < 0) first = i
+      matched += 1
+    } else if (matched > 0) {
+      gap += 1
+    }
+  }
+  if (matched < needle.length) return null
+  return 300 - first * 2 - Math.min(200, gap) - Math.min(100, hay.length)
+}
+
 /** 字符串 → [0,1) 的确定性伪随机（FNV-1a）。初始散射必须确定性，否则每次刷新布局都会变。 */
 function hash01(text: string): number {
   let h = 2166136261
@@ -721,6 +751,8 @@ interface SceneProps {
   hovered: string | null
   highlighted: Set<string> | null
   transientIds: Set<string>
+  /** 搜索命中的节点 id：这些节点即使平时不常显标签，也要把名字显示出来 */
+  matchedIds: Set<string>
   /** 图例点选的类型：非空时只画该类型的节点与「两端都可见」的边 */
   typeFilter: string | null
   /** useState 的 setter，引用天然稳定 */
@@ -744,6 +776,7 @@ const GraphScene = memo(function GraphScene({
   hovered,
   highlighted,
   transientIds,
+  matchedIds,
   typeFilter,
   onHover,
   onOpen,
@@ -779,7 +812,8 @@ const GraphScene = memo(function GraphScene({
   // 领域框的 key 带 domain: 前缀，悬停时要按领域而不是来源判断激活
   const domainTone = (key: string) =>
     hoveredDomain === null ? '' : key === `domain:${hoveredDomain}` ? ' is-active' : ' is-dim'
-  const showLabel = (id: string) => layout.labeledIds.has(id) || transientIds.has(id)
+  const showLabel = (id: string) =>
+    layout.labeledIds.has(id) || transientIds.has(id) || matchedIds.has(id)
   /** 悬停才冒出来的标签不可命中：鼠标扫过时不会被它抢走 hover，也不会压着圆点抢点击 */
   const isFloatLabel = (id: string) => !layout.labeledIds.has(id) && id !== hovered
   /** 实际要画的节点：无过滤时就是全量，有过滤时只留该类型 */
@@ -927,6 +961,8 @@ export function GraphCanvas({
   const [hovered, setHovered] = useState<string | null>(null)
   /** 图例点选的节点类型：null 表示不过滤。只影响渲染，不触发重新布局 */
   const [typeFilter, setTypeFilter] = useState<string | null>(null)
+  /** 搜索框内容：非空时模糊匹配节点名并高亮显示（同样只影响渲染，不重跑布局） */
+  const [query, setQuery] = useState('')
   const [view, setView] = useState({ k: 1, x: 0, y: 0 })
   const [panning, setPanning] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
@@ -949,9 +985,35 @@ export function GraphCanvas({
     [layout, typeFilter],
   )
 
+  /**
+   * 搜索匹配：标题与路径都作为命中依据，取分高的一侧。
+   * ids 用于高亮全部命中项；labelIds 只给分数靠前的一批显示名字。
+   * 刻意只算「哪些点命中」，不动节点坐标 —— 一搜索就重排整张图反而认不出原来是哪些点。
+   */
+  const matches = useMemo(() => {
+    const needle = query.trim().toLowerCase()
+    if (needle === '') return null
+    const scored: Array<{ id: string; score: number }> = []
+    for (const node of graph.nodes) {
+      const score = Math.max(
+        fuzzyScore(titleOf(node), needle) ?? Number.NEGATIVE_INFINITY,
+        fuzzyScore(node.path, needle) ?? Number.NEGATIVE_INFINITY,
+      )
+      if (score > Number.NEGATIVE_INFINITY) scored.push({ id: node.id, score })
+    }
+    scored.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+    return {
+      count: scored.length,
+      ids: new Set(scored.map((item) => item.id)),
+      labelIds: new Set(scored.slice(0, MAX_SEARCH_LABELS).map((item) => item.id)),
+    }
+  }, [graph.nodes, query])
+  /** 搜索为空时用模块级常量，避免每次渲染新建 Set 把 GraphScene 的 memo 冲掉 */
+  const matchedIds = matches ? matches.labelIds : EMPTY_IDS
+
   // 边比节点多得多（真实数据 71 节点 393 条边），单靠放大仍难辨：
   // 悬停时只留该节点与其直接邻居，其余淡化。
-  const highlighted = useMemo(() => {
+  const neighborIds = useMemo(() => {
     if (hovered === null) return null
     const set = new Set([hovered])
     for (const edge of graph.edges) {
@@ -961,17 +1023,28 @@ export function GraphCanvas({
     return set
   }, [hovered, graph.edges])
 
+  /**
+   * 画布高亮集合：搜索优先 —— 正在看「哪些节点叫这个名字」时，
+   * 鼠标扫过不该把结果集换成邻居集；清空搜索后自然回落到悬停邻居。
+   */
+  const highlighted = matches ? matches.ids : neighborIds
+
   // 只有头部文案用得到；画布内的淡化/高亮判断全在 GraphScene 里按 hovered 现算
   const hoveredItem = hovered === null ? null : positions.get(hovered) ?? null
 
   // 悬停时额外冒出来的邻居标签：依然只放在空白处（不压节点圆、不压已显示的标签）。
   // 否则标签会盖住圆点，而且「鼠标压住标签 → 标签被挤掉 → 又冒出来」来回抖动，点击也点不中。
   const transientIds = useMemo(() => {
-    if (highlighted === null || hovered === null) return EMPTY_IDS
+    if (neighborIds === null || hovered === null) return EMPTY_IDS
     const boxes = [...layout.labelBoxes]
     const keep = new Set<string>()
     const candidates = layout.placed
-      .filter((item) => highlighted.has(item.node.id) && !layout.labeledIds.has(item.node.id))
+      .filter(
+        (item) =>
+          neighborIds.has(item.node.id) &&
+          !layout.labeledIds.has(item.node.id) &&
+          !matchedIds.has(item.node.id),
+      )
       .sort(
         (a, b) =>
           Number(a.node.id !== hovered) - Number(b.node.id !== hovered) ||
@@ -1102,6 +1175,31 @@ export function GraphCanvas({
                 : `大小=被引用次数，${hint}；滚轮缩放、拖动平移，点击节点打开页面`}
           </span>
         </div>
+        {/* 画布搜索：输入即模糊匹配节点名（连续子串优先，否则按字符顺序子序列），
+            命中项高亮并在图上直接显示名字；只改渲染，不重跑布局 */}
+        <div className="graph-search">
+          <input
+            type="text"
+            className="graph-search-input"
+            value={query}
+            placeholder="搜索节点名称…"
+            aria-label="搜索图谱节点"
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') setQuery('')
+            }}
+          />
+          {query.trim() !== '' && (
+            <>
+              <span className="graph-search-count muted">
+                {matches && matches.count > 0 ? `${matches.count} 个匹配` : '无匹配'}
+              </span>
+              <button type="button" className="graph-tool" title="清空搜索" onClick={() => setQuery('')}>
+                ×
+              </button>
+            </>
+          )}
+        </div>
         <div className="graph-tools">
           <button
             type="button"
@@ -1157,6 +1255,7 @@ export function GraphCanvas({
             hovered={hovered}
             highlighted={highlighted}
             transientIds={transientIds}
+            matchedIds={matchedIds}
             typeFilter={typeFilter}
             onHover={setHovered}
             onOpen={onOpen}

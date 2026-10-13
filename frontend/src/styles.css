@@ -1019,6 +1019,28 @@ a.link-button:hover {
   line-height: 1.4;
 }
 
+/* 画布搜索：输入即模糊匹配节点名，命中项高亮并直接在图上显示名字 */
+.graph-search {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 全局 input 是 width:100%，这里收回固定宽度，避免把头部按钮挤出视线 */
+.graph-search-input {
+  width: 150px;
+  padding: 2px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.graph-search-count {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .graph-zoom {
   min-width: 38px;
   font-variant-numeric: tabular-nums;
