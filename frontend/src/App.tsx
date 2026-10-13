@@ -25,13 +25,15 @@ import IngestPanel from './components/IngestPanel'
 import KnowledgeTree from './components/KnowledgeTree'
 import PageView from './components/PageView'
 import SearchPanel from './components/SearchPanel'
+import SourcePanel from './components/SourcePanel'
 
-type LeftTab = 'tree' | 'search' | 'ingest' | 'graph' | 'stats'
+type LeftTab = 'tree' | 'sources' | 'search' | 'ingest' | 'graph' | 'stats'
 /** 中栏展示什么：页面详情、整幅知识图谱，或统计看板。 */
 type CenterView = 'page' | 'graph' | 'stats'
 
 const TABS: Array<{ key: LeftTab; label: string }> = [
   { key: 'tree', label: '知识树' },
+  { key: 'sources', label: '源文件' },
   { key: 'search', label: '搜索' },
   { key: 'ingest', label: '导入' },
   { key: 'graph', label: '图谱' },
@@ -329,6 +331,14 @@ export default function App() {
                 <p className="error-text">页面列表加载失败：{pagesError}</p>
               ) : (
                 <KnowledgeTree pages={pages} selectedPath={selectedPath} onSelect={openPage} />
+              ))}
+            {tab === 'sources' &&
+              (project === ALL_PROJECTS ? (
+                <p className="empty">
+                  源文件按领域归属：请先在右上角把「全部领域」换成某个领域。
+                </p>
+              ) : (
+                <SourcePanel project={project} />
               ))}
             {tab === 'search' && <SearchPanel project={project} onOpen={openPage} />}
             {tab === 'ingest' &&

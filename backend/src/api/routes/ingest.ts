@@ -310,10 +310,15 @@ ingestRouter.post('/sources/url', async (req: Request, res: Response, next: Next
   }
 });
 
-/** GET /api/sources?project=default&limit=100 */
+/**
+ * GET /api/sources?project=default&limit=100
+ *
+ * 上限放到 5000：前端的「源文件」列表要一次取全整个领域的来源（光互联已有 983 个），
+ * 500 会把一半文件悄悄截掉。来源行很轻（约 200 字节），一次取几千条仍是百 KB 量级。
+ */
 ingestRouter.get('/sources', async (req, res, next) => {
   try {
-    const limit = asLimit(req.query.limit, 100, 500);
+    const limit = asLimit(req.query.limit, 100, 5000);
 
     const projectId = await requireProjectId(asString(req.query.project), res);
     if (!projectId) return;

@@ -573,9 +573,12 @@ export function search(project: string, q: string, limit = 20): Promise<SearchRe
   )
 }
 
-export function getSources(project: string): Promise<SourceItem[]> {
+/**
+ * 来源文件列表。limit 不传时用后端默认（100）；「源文件」列表会传一个大值把整个领域一次取全。
+ */
+export function getSources(project: string, limit?: number): Promise<SourceItem[]> {
   return request(
-    apiUrl('/api/sources', { project }),
+    apiUrl('/api/sources', { project, limit }),
     { headers: { Accept: 'application/json' } },
     mockSources,
   )

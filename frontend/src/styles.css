@@ -663,6 +663,52 @@ a.link-button:hover {
   word-break: break-all;
 }
 
+/* ------------------------------ 源文件浏览 ---------------------------- */
+
+.source-browser {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.source-filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.source-count {
+  flex: none;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 一条来源占一行：文件名即直达原文的链接，标题与元信息各占整行，长文件名可折行 */
+.source-browser .source-list li {
+  display: block;
+}
+
+.source-name {
+  display: block;
+  font-size: 13px;
+  color: var(--accent);
+  word-break: break-all;
+  text-decoration: none;
+}
+
+.source-name:hover {
+  text-decoration: underline;
+}
+
+.source-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
 .page-footer {
   font-size: 12px;
   border-top: 1px solid var(--border);
