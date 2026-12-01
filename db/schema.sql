@@ -89,6 +89,20 @@ CREATE TABLE IF NOT EXISTS wiki_communities (
 );
 CREATE INDEX IF NOT EXISTS wiki_communities_page_idx ON wiki_communities (page_id);
 
+-- ---------------------------------------------------------------- page_views（词条访问量，按天累加）
+-- 只存「某领域某页某天被打开了几次」的计数，不存单次明细：
+-- 统计页只需要按天汇总与词条排行，明细会让表随访问量无限增长且没有查询价值。
+-- day 用北京时间的自然日，与其它统计口径一致；页面被删除后历史访问量仍保留（path 是快照）。
+CREATE TABLE IF NOT EXISTS page_views (
+  project_id  UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  page_path   TEXT NOT NULL,
+  day         DATE NOT NULL,
+  views       INT NOT NULL DEFAULT 0,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (project_id, page_path, day)
+);
+CREATE INDEX IF NOT EXISTS page_views_day_idx ON page_views (project_id, day);
+
 -- ---------------------------------------------------------------- 默认项目
 INSERT INTO projects (name, purpose_md)
 VALUES ('default', '个人/团队知识库：把原始文档编译为持久、互相链接的 wiki。')

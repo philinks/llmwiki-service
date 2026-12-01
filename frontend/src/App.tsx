@@ -9,6 +9,7 @@ import {
   getProjects,
   getStats,
   isMockActive,
+  recordPageView,
   subscribeMock,
   type GraphData,
   type Health,
@@ -187,6 +188,8 @@ export default function App() {
       const content = await getPageContent(target, path)
       if (seqRef.current !== seq) return
       setPage(content)
+      // 成功打开才算一次访问：请求失败（页面不存在/后端异常）不该计入访问量
+      recordPageView(target, path)
     } catch (err) {
       if (seqRef.current !== seq) return
       setPage(null)
@@ -358,7 +361,7 @@ export default function App() {
           {centerView === 'graph' ? (
             renderGraph((data) => <GraphCanvas graph={data} onOpen={openPage} />)
           ) : centerView === 'stats' ? (
-            renderStats((data) => <DashboardPanel stats={data} />)
+            renderStats((data) => <DashboardPanel stats={data} onOpen={openPage} />)
           ) : (
             <PageView
               page={page}

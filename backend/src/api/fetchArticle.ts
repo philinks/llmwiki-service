@@ -21,7 +21,12 @@ const log = createLogger({ mod: 'api', sub: 'fetchArticle' });
 /** 抓取超时：单跳请求的超时，避免慢站点把 API 的请求挂住。 */
 const FETCH_TIMEOUT_MS = 20_000;
 /** HTML 体积上限：正常文章页远小于此，超出多半是视频页/接口页，直接拒绝。 */
-const MAX_HTML_BYTES = 5 * 1024 * 1024;
+const MAX_HTML_BYTES = 10 * 1024 * 1024;
+/**
+ * PDF 体积上限：论文 PDF 常有几 MB 到几十 MB（arXiv 上 20MB 很常见），
+ * 按网页的档位卡会把整类链接挡在门外；这里单独给一档，同时仍防止一次导入吃满内存。
+ */
+const MAX_PDF_BYTES = 50 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 /** 正文过短阈值：低于此值通常是反爬拦截页或需要 JS 渲染的空壳，导入它只会污染 wiki。 */
 const MIN_TEXT_CHARS = 200;
@@ -57,7 +62,14 @@ export class ArticleFetchError extends Error {
   }
 }
 
-export interface FetchedArticle {
+/** 已下载的正文插图：清单条目 + 图片字节。 */
+export interface FetchedImage extends ArticleImageRef {
+  data: Buffer;
+}
+
+export interface FetchedHtmlArticle {
+  /** 材料形态：网页/纯文本走「正文转 Markdown」，PDF 则原样落盘交给 worker 的 PDF 抽取链路。 */
+  kind: 'html';
   /** 经重定向后的最终 URL，作为来源的 origin_url 存档。 */
   url: string;
   title: string;
@@ -68,10 +80,17 @@ export interface FetchedArticle {
   images: FetchedImage[];
 }
 
-/** 已下载的正文插图：清单条目 + 图片字节。 */
-export interface FetchedImage extends ArticleImageRef {
+export interface FetchedPdfArticle {
+  kind: 'pdf';
+  url: string;
+  /** 由 Content-Disposition 或 URL 末段推出来的文件名（不含 .pdf），仅用于命名与展示。 */
+  title: string;
+  /** PDF 原始字节。 */
   data: Buffer;
+  bytes: number;
 }
+
+export type FetchedArticle = FetchedHtmlArticle | FetchedPdfArticle;
 
 /** 判断 IP 是否属于内网/环回/链路本地等不可信网段（SSRF 防护）。 */
 function isPrivateIp(ip: string): boolean {
@@ -129,7 +148,7 @@ async function assertPublicTarget(raw: string): Promise<URL> {
 }
 
 /** 按上限读取响应体，超限即中止（避免把一个超大页面整个读进内存）。 */
-async function readCapped(res: Response, max: number): Promise<Buffer> {
+async function readCapped(res: Response, max: number, label: string): Promise<Buffer> {
   const body = res.body;
   if (!body) return Buffer.alloc(0);
 
@@ -143,25 +162,50 @@ async function readCapped(res: Response, max: number): Promise<Buffer> {
     total += value.byteLength;
     if (total > max) {
       await reader.cancel().catch(() => undefined);
-      throw new ArticleFetchError(`网页体积超过 ${Math.round(max / 1024 / 1024)}MB 上限，未导入`, 422);
+      throw new ArticleFetchError(
+        `${label}体积超过 ${Math.round(max / 1024 / 1024)}MB 上限，未导入`,
+        422,
+      );
     }
     chunks.push(Buffer.from(value));
   }
   return Buffer.concat(chunks);
 }
 
+/** 响应头声明的 PDF。有的站点（含部分论文站）会回 application/octet-stream，所以再看文件头。 */
+function isPdfContentType(contentType: string): boolean {
+  return /application\/pdf/i.test(contentType);
+}
+
+/** PDF 文件头魔数 `%PDF-`：兼容把 .pdf 当二进制流返回的站点。 */
+function looksLikePdf(body: Buffer): boolean {
+  return body.subarray(0, 5).toString('latin1') === '%PDF-';
+}
+
 /**
- * 抓取 HTML。手动跟随重定向而不是用 fetch 的 redirect: 'follow'，
+ * 抓取目标。手动跟随重定向而不是用 fetch 的 redirect: 'follow'，
  * 因为每一跳都要重新做一次公网校验，否则 302 到内网就绕过了上面的防护。
+ *
+ * 按 Content-Type 选体积上限：PDF 用更宽的档位，其余（网页）仍按网页上限。
+ * URL 导入既要支持网页也要支持「链接本身就是 PDF」（如 arXiv 的 /pdf/xxxx），
+ * 所以这里不再假设目标一定是 HTML，而是把原始字节交给调用方判断。
  */
-async function fetchHtml(start: URL): Promise<{ html: Buffer; contentType: string; finalUrl: string }> {
+async function fetchTarget(start: URL): Promise<{
+  body: Buffer;
+  contentType: string;
+  contentDisposition: string;
+  finalUrl: string;
+}> {
   let current = start;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     const res = await fetch(current, {
       redirect: 'manual',
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      headers: { 'user-agent': USER_AGENT, accept: 'text/html,application/xhtml+xml,text/plain' },
+      headers: {
+        'user-agent': USER_AGENT,
+        accept: 'text/html,application/xhtml+xml,text/plain,application/pdf',
+      },
     }).catch((err: unknown) => {
       const message = err instanceof Error ? err.message : String(err);
       throw new ArticleFetchError(`抓取失败：${message}`, 422);
@@ -182,9 +226,12 @@ async function fetchHtml(start: URL): Promise<{ html: Buffer; contentType: strin
       );
     }
 
+    const contentType = res.headers.get('content-type') ?? '';
+    const isPdf = isPdfContentType(contentType);
     return {
-      html: await readCapped(res, MAX_HTML_BYTES),
-      contentType: res.headers.get('content-type') ?? '',
+      body: await readCapped(res, isPdf ? MAX_PDF_BYTES : MAX_HTML_BYTES, isPdf ? 'PDF' : '网页'),
+      contentType,
+      contentDisposition: res.headers.get('content-disposition') ?? '',
       finalUrl: current.toString(),
     };
   }
@@ -364,7 +411,7 @@ async function fetchImage(url: URL, referer: string): Promise<Buffer> {
     await res.body?.cancel().catch(() => undefined);
     return Buffer.alloc(0);
   }
-  return readCapped(res, MAX_IMAGE_BYTES).catch(() => Buffer.alloc(0));
+  return readCapped(res, MAX_IMAGE_BYTES, '图片').catch(() => Buffer.alloc(0));
 }
 
 /**
@@ -484,10 +531,10 @@ function sanitizeSegment(input: string): string {
 }
 
 /**
- * 派生 raw 相对路径 `url/<host>/<标题>.md`。
+ * 派生 raw 相对路径 `url/<host>/<标题>.<ext>`。
  * 统一挂在 url/ 下，便于和上传的原始文件区分。
  */
-export function articlePath(url: string, title: string): string {
+function urlMaterialPath(url: string, title: string, ext: 'md' | 'pdf'): string {
   const parsed = new URL(url);
   const host = sanitizeSegment(parsed.hostname) || 'unknown-host';
 
@@ -500,24 +547,76 @@ export function articlePath(url: string, title: string): string {
   }
 
   const slug = sanitizeSegment(title) || sanitizeSegment(decodedSegment) || 'index';
-  return `url/${host}/${slug}.md`;
+  return `url/${host}/${slug}.${ext}`;
 }
 
-/** 抓取并规整一篇文章。失败一律抛 ArticleFetchError（带 HTTP 状态码）。 */
+/** 网页文章的落盘路径（正文是 Markdown）。 */
+export function articlePath(url: string, title: string): string {
+  return urlMaterialPath(url, title, 'md');
+}
+
+/** 链接直接指向 PDF 时的落盘路径：原始 PDF 字节原样保存，交给 worker 的 PDF 抽取链路。 */
+export function pdfArticlePath(url: string, title: string): string {
+  return urlMaterialPath(url, title, 'pdf');
+}
+
+/**
+ * PDF 的展示名：优先 Content-Disposition 里的文件名，其次 URL 末段。
+ * arXiv 这类 `/pdf/1803.02155` 的末段本身就是有意义的编号，直接拿来当标题即可。
+ */
+function pdfTitle(finalUrl: string, contentDisposition: string): string {
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(contentDisposition)?.[1];
+  const plain = /filename="?([^";]+)"?/i.exec(contentDisposition)?.[1];
+  const candidates = [encoded, plain];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    let name = candidate.trim();
+    try {
+      name = decodeURIComponent(name);
+    } catch {
+      // 非法百分号编码，按原值使用
+    }
+    name = name.replace(/\.pdf$/i, '').trim();
+    if (name !== '') return name;
+  }
+
+  const parsed = new URL(finalUrl);
+  const lastSegment = parsed.pathname.split('/').filter(Boolean).pop() ?? '';
+  let decoded = lastSegment;
+  try {
+    decoded = decodeURIComponent(lastSegment);
+  } catch {
+    // 同上
+  }
+  return decoded.replace(/\.pdf$/i, '') || parsed.hostname;
+}
+
+/** 抓取并规整一份材料（网页转 Markdown，或直接是 PDF）。失败一律抛 ArticleFetchError（带 HTTP 状态码）。 */
 export async function fetchArticle(rawUrl: string): Promise<FetchedArticle> {
   const start = await assertPublicTarget(rawUrl);
-  const { html, contentType, finalUrl } = await fetchHtml(start);
+  const { body, contentType, contentDisposition, finalUrl } = await fetchTarget(start);
+
+  // 链接本身就是 PDF（arXiv /pdf/xxxx 这类）：不做正文抽取，原样保存，
+  // 后续走 worker 里已有的 PDF 解析（含扫描件 OCR），与上传 PDF 完全同一条链路。
+  if (isPdfContentType(contentType) || looksLikePdf(body)) {
+    if (!contentType || !isPdfContentType(contentType)) {
+      log.info('pdf detected by magic bytes', { url: finalUrl, contentType });
+    }
+    const title = pdfTitle(finalUrl, contentDisposition);
+    log.info('pdf fetched', { url: finalUrl, title, bytes: body.byteLength });
+    return { kind: 'pdf', url: finalUrl, title, data: body, bytes: body.byteLength };
+  }
 
   const isPlainText = /^text\/plain/i.test(contentType);
   const isHtml = contentType === '' || /text\/html|application\/xhtml\+xml/i.test(contentType);
   if (!isHtml && !isPlainText) {
     throw new ArticleFetchError(
-      `该链接不是网页（Content-Type: ${contentType}），请下载后作为文件上传`,
+      `该链接不是网页或 PDF（Content-Type: ${contentType}），请下载后作为文件上传`,
       422,
     );
   }
 
-  const decoded = decodeHtml(html, contentType);
+  const decoded = decodeHtml(body, contentType);
   const fallbackTitle = sanitizeSegment(new URL(finalUrl).pathname.split('/').filter(Boolean).pop() ?? '');
   const extracted = isPlainText
     ? { title: fallbackTitle, markdown: decoded.trim(), images: [] as WechatImage[] }
@@ -546,5 +645,5 @@ export async function fetchArticle(rawUrl: string): Promise<FetchedArticle> {
     imagesTotal: extracted.images.length,
   });
 
-  return { url: finalUrl, title, markdown, chars: markdown.length, images };
+  return { kind: 'html', url: finalUrl, title, markdown, chars: markdown.length, images };
 }

@@ -14,6 +14,7 @@ import {
   ArticleFetchError,
   articlePath,
   fetchArticle,
+  pdfArticlePath,
   type FetchedArticle,
   type FetchedImage,
 } from '../fetchArticle';
@@ -242,12 +243,14 @@ async function resolveUrlPath(projectId: string, basePath: string, url: string):
   );
   if (!existing || existing.origin_url === url) return basePath;
   const suffix = createHash('sha256').update(url).digest('hex').slice(0, 6);
-  return basePath.replace(/\.md$/i, `-${suffix}.md`);
+  // URL 导入有两种落盘形态（网页 .md / 直链 PDF），后缀要跟着原扩展名走，不能写死 .md
+  return basePath.replace(/\.(md|pdf)$/i, `-${suffix}.$1`);
 }
 
 /**
  * POST /api/sources/url —— 粘贴 URL 导入：
  * 服务端抓取网页 → 正文转 Markdown 落到 raw/sources → 复用文件上传那条 ingest 链路（worker 无需改动）。
+ * 链接本身就是 PDF（如 arXiv 的 /pdf/xxxx）时，直接保存原始 PDF 字节，走 worker 已有的 PDF 解析。
  * body: { url, project?, path? }
  */
 ingestRouter.post('/sources/url', async (req: Request, res: Response, next: NextFunction) => {
@@ -285,16 +288,21 @@ ingestRouter.post('/sources/url', async (req: Request, res: Response, next: Next
       }
       relPath = safe;
     } else {
-      relPath = await resolveUrlPath(projectId, articlePath(article.url, article.title), article.url);
+      const basePath = article.kind === 'pdf'
+        ? pdfArticlePath(article.url, article.title)
+        : articlePath(article.url, article.title);
+      relPath = await resolveUrlPath(projectId, basePath, article.url);
     }
 
+    // PDF 直链与上传 PDF 等价：原样落盘，交给 worker 的 PDF 抽取/OCR 链路；
+    // 网页则落 Markdown，插图旁挂在正文旁。
     const created = await persistSource({
       projectId,
       relPath,
-      docType: 'md',
-      content: Buffer.from(article.markdown, 'utf8'),
+      docType: article.kind === 'pdf' ? 'pdf' : 'md',
+      content: article.kind === 'pdf' ? article.data : Buffer.from(article.markdown, 'utf8'),
       originUrl: article.url,
-      images: article.images,
+      images: article.kind === 'pdf' ? [] : article.images,
     });
 
     log.info('source imported from url', {
@@ -302,7 +310,9 @@ ingestRouter.post('/sources/url', async (req: Request, res: Response, next: Next
       jobId: created.jobId,
       path: relPath,
       url: article.url,
-      images: article.images.length,
+      kind: article.kind,
+      images: article.kind === 'pdf' ? 0 : article.images.length,
+      bytes: article.kind === 'pdf' ? article.bytes : undefined,
     });
     res.status(201).json({ ...created, title: article.title, url: article.url });
   } catch (err) {

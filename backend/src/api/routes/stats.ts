@@ -14,6 +14,10 @@ const TOP_SOURCES = 12;
 const TOP_SOURCE_RANK = 15;
 /** 更新趋势的窗口（天）。 */
 const GROWTH_DAYS = 30;
+/** 访问量统计窗口（天）：与页面更新趋势对齐，看板上两段时间轴一致。 */
+const VIEW_DAYS = 30;
+/** 词条访问排行条数。 */
+const VIEW_TOP = 20;
 
 /** 从 query 取字符串字段（空串按未提供处理）。 */
 function asString(value: unknown): string | null {
@@ -98,6 +102,30 @@ interface BucketRow extends CountRow {
   bucket: string;
 }
 
+/** 访问量的总量口径：今日 / 昨日 / 近 7 天 / 窗口内 / 全部历史。 */
+interface ViewTotalsRow {
+  today: number;
+  yesterday: number;
+  last7: number;
+  window: number;
+  total: number;
+  pages: number;
+}
+
+interface ViewDayRow {
+  day: string;
+  views: number;
+}
+
+interface ViewPageRow {
+  project_id: string;
+  path: string;
+  title: string | null;
+  type: string | null;
+  views: number;
+  today: number;
+}
+
 /**
  * GET /api/stats?project=default —— 知识库统计。
  * 支持 cross-domain（project=*）：此时额外返回按领域的对比，以及每行结果所属的领域名。
@@ -126,6 +154,9 @@ statsRouter.get('/stats', async (req, res, next) => {
       topConceptSources,
       topCitedSources,
       inLinkBuckets,
+      viewTotals,
+      viewDaily,
+      viewTopPages,
     ] = await Promise.all([
         queryOne<TotalsRow>(
           `SELECT
@@ -273,6 +304,45 @@ statsRouter.get('/stats', async (req, res, next) => {
             ORDER BY min(c) ASC`,
           [ids],
         ),
+        // ---- 访问量（词条被打开的次数，按北京自然日累加） ----
+        queryOne<ViewTotalsRow>(
+          `WITH b AS (SELECT (now() AT TIME ZONE 'Asia/Shanghai')::date AS today)
+           SELECT
+             coalesce(sum(v.views) FILTER (WHERE v.day = b.today), 0)::int AS today,
+             coalesce(sum(v.views) FILTER (WHERE v.day = b.today - 1), 0)::int AS yesterday,
+             coalesce(sum(v.views) FILTER (WHERE v.day >= b.today - 6), 0)::int AS last7,
+             coalesce(sum(v.views) FILTER (WHERE v.day >= b.today - ($2::int - 1)), 0)::int AS "window",
+             coalesce(sum(v.views), 0)::int AS total,
+             count(DISTINCT v.page_path)::int AS pages
+           FROM page_views v CROSS JOIN b
+          WHERE v.project_id = ANY($1::uuid[])`,
+          [ids, VIEW_DAYS],
+        ),
+        query<ViewDayRow>(
+          `SELECT to_char(day, 'YYYY-MM-DD') AS day, sum(views)::int AS views
+             FROM page_views
+            WHERE project_id = ANY($1::uuid[])
+              AND day >= (now() AT TIME ZONE 'Asia/Shanghai')::date - ($2::int - 1)
+            GROUP BY 1
+            ORDER BY 1 ASC`,
+          [ids, VIEW_DAYS],
+        ),
+        query<ViewPageRow>(
+          `WITH b AS (SELECT (now() AT TIME ZONE 'Asia/Shanghai')::date AS today)
+           SELECT v.project_id, v.page_path AS path,
+                  max(p.title) AS title, max(p.type) AS type,
+                  sum(v.views)::int AS views,
+                  coalesce(sum(v.views) FILTER (WHERE v.day = b.today), 0)::int AS today
+             FROM page_views v
+             CROSS JOIN b
+             LEFT JOIN wiki_pages p ON p.project_id = v.project_id AND p.path = v.page_path
+            WHERE v.project_id = ANY($1::uuid[])
+              AND v.day >= b.today - ($2::int - 1)
+            GROUP BY v.project_id, v.page_path
+            ORDER BY views DESC, path ASC
+            LIMIT $3`,
+          [ids, VIEW_DAYS, VIEW_TOP],
+        ),
       ]);
 
     const nameOf = (projectId: string) => scope.nameById.get(projectId) ?? null;
@@ -332,6 +402,24 @@ statsRouter.get('/stats', async (req, res, next) => {
         pages: r.pages,
       })),
       inLinkBuckets,
+      views: {
+        days: VIEW_DAYS,
+        today: viewTotals?.today ?? 0,
+        yesterday: viewTotals?.yesterday ?? 0,
+        last7: viewTotals?.last7 ?? 0,
+        window: viewTotals?.window ?? 0,
+        total: viewTotals?.total ?? 0,
+        pages: viewTotals?.pages ?? 0,
+        daily: viewDaily,
+        topPages: viewTopPages.map((r) => ({
+          path: r.path,
+          title: r.title,
+          type: r.type,
+          projectName: nameOf(r.project_id),
+          views: r.views,
+          today: r.today,
+        })),
+      },
     });
   } catch (err) {
     next(err);

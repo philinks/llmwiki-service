@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import { colorOf, labelOf } from './GraphPanel'
-import type { StatsData, StatsGrowthPoint } from '../api'
+import type { StatsData } from '../api'
 
 /**
  * 知识库统计看板。
@@ -97,23 +97,28 @@ function StatCard({ label, value, hint }: { label: string; value: string; hint?:
   )
 }
 
-/** 趋势窗口（天），与后端 GROWTH_DAYS 对齐。 */
-const GROWTH_DAYS = 30
+/** 趋势窗口（天），与后端 GROWTH_DAYS / VIEW_DAYS 对齐。 */
+const TREND_DAYS = 30
 
 const pad2 = (value: number) => String(value).padStart(2, '0')
 
+interface DayPoint {
+  day: string
+  value: number
+}
+
 /**
- * 后端只返回「有更新的日子」，直接用会让柱子按索引等距排列、把空档挤掉，时间轴就失真了。
+ * 后端只返回「有数据的日子」，直接用会让柱子按索引等距排列、把空档挤掉，时间轴就失真了。
  * 这里补齐成连续 30 天（缺失日补 0），柱子间距才等于一天。
  */
-function fillDays(points: StatsGrowthPoint[]): StatsGrowthPoint[] {
-  const byDay = new Map(points.map((point) => [point.day, point.count]))
-  const out: StatsGrowthPoint[] = []
+function fillDays(points: DayPoint[]): DayPoint[] {
+  const byDay = new Map(points.map((point) => [point.day, point.value]))
+  const out: DayPoint[] = []
   const today = new Date()
-  for (let offset = GROWTH_DAYS - 1; offset >= 0; offset -= 1) {
+  for (let offset = TREND_DAYS - 1; offset >= 0; offset -= 1) {
     const date = new Date(today.getFullYear(), today.getMonth(), today.getDate() - offset)
     const key = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
-    out.push({ day: key, count: byDay.get(key) ?? 0 })
+    out.push({ day: key, value: byDay.get(key) ?? 0 })
   }
   return out
 }
@@ -123,10 +128,24 @@ function yTicks(max: number): number[] {
   return [...new Set([max, Math.round(max / 2), 0])].sort((a, b) => b - a)
 }
 
-/** 近 N 天更新趋势：纵向柱状，SVG 画柱子，日期与刻度用 HTML 文本（SVG 里的文字会被非等比缩放拉变形）。 */
-function GrowthChart({ points }: { points: StatsGrowthPoint[] }) {
+/**
+ * 近 30 天按天柱状图（页面更新量与访问量共用）。
+ * 纵向柱状，SVG 画柱子，日期与刻度用 HTML 文本（SVG 里的文字会被非等比缩放拉变形）。
+ */
+function DayBarChart({
+  points,
+  unit,
+  empty,
+  ariaLabel,
+}: {
+  points: DayPoint[]
+  /** 单位，用于悬停提示与底部汇总文案 */
+  unit: string
+  empty: string
+  ariaLabel: string
+}) {
   const days = useMemo(() => fillDays(points), [points])
-  if (points.length === 0) return <p className="empty">最近 30 天没有页面更新记录。</p>
+  if (points.length === 0) return <p className="empty">{empty}</p>
 
   const W = 640
   const H = 150
@@ -134,7 +153,7 @@ function GrowthChart({ points }: { points: StatsGrowthPoint[] }) {
   const PLOT_H = H - PAD_TOP
   const slot = W / days.length
   const barW = Math.max(3, slot * 0.7)
-  const max = Math.max(1, ...days.map((point) => point.count))
+  const max = Math.max(1, ...days.map((point) => point.value))
   const ticks = yTicks(max)
   // viewBox 高度与 .growth-chart 的 CSS 高度同为 150px，纵向 1 单位 = 1px，
   // 因此纵轴刻度可以直接按「数值 → 像素」换算定位，不必在 SVG 里写会被拉变形的文字。
@@ -155,7 +174,7 @@ function GrowthChart({ points }: { points: StatsGrowthPoint[] }) {
           viewBox={`0 0 ${W} ${H}`}
           preserveAspectRatio="none"
           role="img"
-          aria-label="近 30 天页面更新趋势"
+          aria-label={ariaLabel}
         >
           {/* 刻度网格线：让左侧数字与柱子高度对得上 */}
           {ticks.map((value) => (
@@ -170,7 +189,7 @@ function GrowthChart({ points }: { points: StatsGrowthPoint[] }) {
             />
           ))}
           {days.map((point, index) => {
-            const height = (point.count / max) * PLOT_H
+            const height = (point.value / max) * PLOT_H
             return (
               <rect
                 key={point.day}
@@ -181,7 +200,7 @@ function GrowthChart({ points }: { points: StatsGrowthPoint[] }) {
                 height={Math.max(height, 1)}
                 rx={1.5}
               >
-                <title>{`${point.day}：${point.count} 页`}</title>
+                <title>{`${point.day}：${point.value} ${unit}`}</title>
               </rect>
             )
           })}
@@ -190,7 +209,7 @@ function GrowthChart({ points }: { points: StatsGrowthPoint[] }) {
       <div className="growth-axis muted">
         <span>{days[0].day}</span>
         <span>
-          峰值 {max} 页/天 · 共 {th(days.reduce((sum, point) => sum + point.count, 0))} 页
+          峰值 {max} {unit}/天 · 共 {th(days.reduce((sum, point) => sum + point.value, 0))} {unit}
         </span>
         <span>{days[days.length - 1].day}</span>
       </div>
@@ -235,9 +254,16 @@ export function StatsRankList({
   )
 }
 
-/** 中栏看板：指标卡 + 引用排名 + 各类分布 + 更新趋势。 */
-export default function DashboardPanel({ stats }: { stats: StatsData }) {
-  const { totals, scope } = stats
+/** 中栏看板：指标卡 + 引用排名 + 各类分布 + 更新趋势 + 访问量。 */
+export default function DashboardPanel({
+  stats,
+  onOpen,
+}: {
+  stats: StatsData
+  /** 点击访问排行里的词条直接打开对应页面 */
+  onOpen: (path: string, projectName?: string | null) => void
+}) {
+  const { totals, scope, views } = stats
   const avgLinks = totals.pages > 0 ? totals.links / totals.pages : 0
   const orphanRate = totals.pages > 0 ? (totals.orphans / totals.pages) * 100 : 0
 
@@ -313,12 +339,32 @@ export default function DashboardPanel({ stats }: { stats: StatsData }) {
     .filter((row) => row.bucket === '16-31' || row.bucket === '32+')
     .reduce((sum, row) => sum + row.count, 0)
 
+  // 词条访问排行：数值是窗口内被打开的次数，悬停显示路径、类型与今日次数
+  const viewPageItems: BarItem[] = views.topPages.map((page) => ({
+    key: `${page.projectName ?? ''}/${page.path}`,
+    label: titleOf(page.title, page.path),
+    value: page.views,
+    color: colorOf(page.type ?? 'unknown'),
+    hint: `${page.path}${page.projectName ? ` · ${page.projectName}` : ''} · 今日 ${page.today} 次`,
+    onClick: () => onOpen(page.path, page.projectName),
+  }))
+
   return (
     <div className="dashboard">
       <div className="stat-grid">
         <StatCard label="Wiki 页面" value={th(totals.pages)} />
         <StatCard label="引用链接" value={th(totals.links)} hint="页面之间的 [[wikilink]] 有向边总数" />
         <StatCard label="来源文档" value={th(totals.sources)} />
+        <StatCard
+          label="今日访问"
+          value={th(views.today)}
+          hint={`昨日 ${th(views.yesterday)} 次；词条被打开一次算一次`}
+        />
+        <StatCard
+          label={`近 ${views.days} 天访问`}
+          value={th(views.window)}
+          hint={`其中近 7 天 ${th(views.last7)} 次；全部历史累计 ${th(views.total)} 次`}
+        />
         <StatCard
           label="平均每页出链"
           value={avgLinks.toFixed(1)}
@@ -366,7 +412,34 @@ export default function DashboardPanel({ stats }: { stats: StatsData }) {
       <section className="dash-section">
         <h3>近 30 天页面更新趋势</h3>
         <p className="muted dash-note">按页面 updated_at 归日统计（北京时间），反映入库活跃度。</p>
-        <GrowthChart points={stats.growth} />
+        <DayBarChart
+          points={stats.growth.map((point) => ({ day: point.day, value: point.count }))}
+          unit="页"
+          empty="最近 30 天没有页面更新记录。"
+          ariaLabel="近 30 天页面更新趋势"
+        />
+      </section>
+
+      <section className="dash-section">
+        <h3>近 {views.days} 天访问量趋势</h3>
+        <p className="muted dash-note">
+          每打开一个词条记一次（北京时间归日）。今日 {th(views.today)} 次，昨日 {th(views.yesterday)} 次，
+          全部历史累计 {th(views.total)} 次。
+        </p>
+        <DayBarChart
+          points={views.daily.map((point) => ({ day: point.day, value: point.views }))}
+          unit="次"
+          empty={`最近 ${views.days} 天没有访问记录。`}
+          ariaLabel={`近 ${views.days} 天访问量趋势`}
+        />
+      </section>
+
+      <section className="dash-section">
+        <h3>词条访问排行（近 {views.days} 天 Top {views.topPages.length}）</h3>
+        <p className="muted dash-note">
+          点击条目可直接打开该页。共 {th(views.pages)} 个词条有访问记录；数值为窗口内被打开的次数。
+        </p>
+        <BarList items={viewPageItems} empty="还没有访问记录。" />
       </section>
 
       <div className="dash-columns">

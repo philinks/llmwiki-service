@@ -152,6 +152,48 @@ pagesRouter.get('/pages/content', async (req, res, next) => {
   }
 });
 
+/**
+ * POST /api/pages/view —— 记录一次词条访问（按「领域 + 页面 + 北京自然日」累加）。
+ *
+ * 单独一个写接口而不是塞进 GET /pages/content：读接口保持无副作用，
+ * 统计也只统计「用户真的打开了这一页」，抓取/预取不会被算进来。
+ * 前端是 fire-and-forget，这里的失败不影响阅读，所以校验失败直接 4xx 由前端忽略。
+ */
+pagesRouter.post('/pages/view', async (req, res, next) => {
+  try {
+    const projectId = await requireProjectId(asString(req.body?.project), res);
+    if (!projectId) return;
+
+    const wikiPath = asString(req.body?.path);
+    if (!wikiPath) {
+      res.status(400).json({ error: { message: 'path is required' } });
+      return;
+    }
+
+    // 只统计真实存在的页面：路径写错（或页面已删）不该在统计里留下幽灵条目
+    const page = await queryOne<{ id: string }>(
+      'SELECT id FROM wiki_pages WHERE project_id = $1 AND path = $2',
+      [projectId, wikiPath],
+    );
+    if (!page) {
+      res.status(404).json({ error: { message: `page not found: ${wikiPath}` } });
+      return;
+    }
+
+    await query(
+      `INSERT INTO page_views (project_id, page_path, day, views)
+       VALUES ($1, $2, (now() AT TIME ZONE 'Asia/Shanghai')::date, 1)
+       ON CONFLICT (project_id, page_path, day)
+       DO UPDATE SET views = page_views.views + 1, updated_at = now()`,
+      [projectId, wikiPath],
+    );
+
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
 interface GraphNodeRow {
   id: string;
   path: string;

@@ -497,6 +497,43 @@ export function mockStats(): StatsData {
       })
       .sort((a, b) => b.inLinks - a.inLinks),
     inLinkBuckets: BUCKETS.map((bucket) => ({ bucket, count: bucketCounts.get(bucket) ?? 0 })),
+    // 访问量 mock：用页面序号算一组确定性的次数，保证每次渲染一致、也能看出趋势形态
+    ...(() => {
+      const VIEW_DAYS = 30
+      const today = new Date()
+      const pad = (value: number) => String(value).padStart(2, '0')
+      const daily = Array.from({ length: VIEW_DAYS }, (_, index) => {
+        const date = new Date(today.getFullYear(), today.getMonth(), today.getDate() - (VIEW_DAYS - 1 - index))
+        return {
+          day: `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
+          views: (index * 11 + 7) % 37,
+        }
+      })
+      const topPages = PAGES.slice(0, 20)
+        .map((page, index) => ({
+          path: page.path,
+          title: page.title,
+          type: page.type,
+          projectName: domainName,
+          views: Math.max(1, 40 - index * 2),
+          today: index % 5,
+        }))
+        .sort((a, b) => b.views - a.views)
+      const windowViews = daily.reduce((sum, point) => sum + point.views, 0)
+      return {
+        views: {
+          days: VIEW_DAYS,
+          today: daily[daily.length - 1]?.views ?? 0,
+          yesterday: daily[daily.length - 2]?.views ?? 0,
+          last7: daily.slice(-7).reduce((sum, point) => sum + point.views, 0),
+          window: windowViews,
+          total: windowViews * 3,
+          pages: topPages.length,
+          daily,
+          topPages,
+        },
+      }
+    })(),
   }
 }
 

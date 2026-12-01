@@ -235,11 +235,11 @@ export default function IngestPanel({ project, onChanged }: IngestPanelProps) {
 
       <form className="upload-form" onSubmit={submitUrl}>
         <label className="field">
-          <span>或粘贴文章 URL（服务端抓取正文后 ingest）</span>
+          <span>或粘贴文章 / PDF 链接（服务端抓取后 ingest）</span>
           <input
             type="text"
             value={articleUrl}
-            placeholder="https://example.com/article"
+            placeholder="https://example.com/article 或 https://arxiv.org/pdf/1803.02155"
             onChange={(event) => setArticleUrl(event.target.value)}
           />
         </label>

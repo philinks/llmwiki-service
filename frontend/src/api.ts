@@ -239,6 +239,45 @@ export interface StatsBucket {
   count: number
 }
 
+/** 某天的访问量（北京时间自然日）。 */
+export interface StatsViewPoint {
+  /** YYYY-MM-DD（北京时间） */
+  day: string
+  views: number
+}
+
+/** 词条访问排行的一行。 */
+export interface StatsViewPage {
+  path: string
+  title: string | null
+  type: string | null
+  projectName?: string | null
+  /** 统计窗口内被打开的次数 */
+  views: number
+  /** 其中今天的次数 */
+  today: number
+}
+
+/**
+ * 访问量统计：整体（按天）+ 词条（排行）。
+ * 口径是「页面被打开一次」，由 POST /api/pages/view 累加。
+ */
+export interface StatsViews {
+  /** 统计窗口（天），与页面更新趋势一致 */
+  days: number
+  today: number
+  yesterday: number
+  last7: number
+  /** 窗口内合计 */
+  window: number
+  /** 全部历史合计 */
+  total: number
+  /** 有过访问的页面数（全部历史） */
+  pages: number
+  daily: StatsViewPoint[]
+  topPages: StatsViewPage[]
+}
+
 export interface StatsData {
   scope: { all: boolean; projects: Array<{ id: string; name: string }> }
   totals: StatsTotals
@@ -253,6 +292,7 @@ export interface StatsData {
   topConceptSources: StatsConceptSource[]
   topCitedSources: StatsCitedSource[]
   inLinkBuckets: StatsBucket[]
+  views: StatsViews
 }
 
 export interface SearchHit {
@@ -563,6 +603,23 @@ export function getStats(project: string): Promise<StatsData> {
     { headers: { Accept: 'application/json' } },
     mockStats,
   )
+}
+
+/**
+ * 记录一次词条访问（按天累加）。
+ *
+ * 刻意不走 request()：这是纯埋点，失败（后端旧版本没有该接口、网络抖动、页面已删）
+ * 都不该弹错、也不该把界面切到 mock，所以这里吞掉一切异常，且不返回 Promise。
+ * 只在打开「具体领域」的页面时记录：跨领域视图下无法确定归属，后端也会 400。
+ */
+export function recordPageView(project: string, path: string): void {
+  if (project === '' || project === ALL_PROJECTS) return
+  void fetch('/api/pages/view', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project, path }),
+    keepalive: true,
+  }).catch(() => undefined)
 }
 
 export function search(project: string, q: string, limit = 20): Promise<SearchResult> {
