@@ -93,6 +93,17 @@ function readLlm(configDir: string): Partial<{
   return (parseYaml(readFileSync(file, 'utf8')) ?? {}) as Record<string, never>;
 }
 
+/**
+ * 读取环境变量时把「未设置」与「设成空串」一视同仁。
+ * docker-compose 里 `LLM_INGEST_MODEL: ${LLM_INGEST_MODEL:-}` 这类写法会注入空串，
+ * 若按 ?? 判断就会得到一个空模型名，因此这里统一回落到文件配置/默认值。
+ */
+function envStr(name: string): string | undefined {
+  const value = process.env[name];
+  if (value === undefined || value.trim() === '') return undefined;
+  return value;
+}
+
 export function loadConfig(): AppConfig {
   const env = process.env;
   const configDir = env.CONFIG_DIR ?? '/etc/llmwiki';
@@ -112,12 +123,17 @@ export function loadConfig(): AppConfig {
 
   return {
     configDir,
-    dbDsn: env.DB_DSN ?? 'postgres://llmwiki:llmwiki@localhost:5432/llmwiki',
+    dbDsn: envStr('DB_DSN') ?? 'postgres://llmwiki:llmwiki@localhost:5432/llmwiki',
     llm: {
       provider: llmFile.provider ?? 'openai-compat',
-      baseUrl: env.LLM_BASE_URL ?? llmFile.base_url ?? 'http://localhost:8000/v1',
-      chatModel: env.LLM_CHAT_MODEL ?? llmFile.chat_model ?? 'default',
-      ingestModel: env.LLM_INGEST_MODEL ?? llmFile.ingest_model ?? llmFile.chat_model ?? 'default',
+      baseUrl: envStr('LLM_BASE_URL') ?? llmFile.base_url ?? 'http://localhost:8000/v1',
+      chatModel: envStr('LLM_CHAT_MODEL') ?? llmFile.chat_model ?? 'default',
+      ingestModel:
+        envStr('LLM_INGEST_MODEL') ??
+        envStr('LLM_CHAT_MODEL') ??
+        llmFile.ingest_model ??
+        llmFile.chat_model ??
+        'default',
       stream: llmFile.stream ?? true,
       timeoutSec: Number(env.LLM_TIMEOUT_SEC ?? llmFile.timeout_sec ?? 300),
       maxTokens: Number(env.LLM_MAX_TOKENS ?? llmFile.max_tokens ?? 4096),

@@ -17,14 +17,29 @@ resources:
   - deploy/k8s/20-api.yaml
   - deploy/k8s/30-worker.yaml
   - deploy/k8s/40-frontend.yaml
-  # 不含 50-ingress.yaml：集群里没有可用的 IngressClass，入口改由 frontend-svc 的 LoadBalancer 承担
+  # 不含 50-ingress.yaml：入口由 frontend-svc 的 LoadBalancer 承担；
+  # 若你的集群没有 LoadBalancer 实现，可改成 NodePort 或自行补 Ingress。
   - deploy/k8s/60-cronjob-graph.yaml
   - deploy/k8s/61-cronjob-links.yaml
   - deploy/k8s/62-cronjob-merge.yaml
-  # 备份 CronJob：需先建好 Secret llmwiki-backup-secret（备份机私钥）与 llmwiki-secret 里的 REDIS_URL
-  - deploy/k8s/63-cronjob-backup.yaml
-  # 知识简报 CronJob：需先在 Secret llmwiki-secret 里补 DINGTALK_WEBHOOK / DINGTALK_SECRET
+  # 备份 CronJob（63）依赖 JuiceFS + Redis + 一台独立备份机，属于可选组件，
+  # 默认不启用；按需执行 kubectl apply -f deploy/k8s/63-cronjob-backup.yaml。
+  # - deploy/k8s/63-cronjob-backup.yaml
+  # 知识简报 CronJob（64）：未配置 DINGTALK_* 时会自动跳过推送。
   - deploy/k8s/64-cronjob-briefing.yaml
+
+# 镜像参数唯一注入点：把 newName 改成你的镜像仓库地址、newTag 改成你的版本即可，
+# 所有 Deployment / StatefulSet / CronJob 里的 llmwiki/backend、llmwiki/frontend 会同步替换。
+# 也可以不改文件，用 kustomize CLI 一次性改：
+#   kustomize edit set image llmwiki/backend=<registry>/<project>/backend:0.1.0 \
+#                           llmwiki/frontend=<registry>/<project>/frontend:0.1.0
+images:
+  - name: llmwiki/backend
+    newName: llmwiki/backend
+    newTag: "0.1.0"
+  - name: llmwiki/frontend
+    newName: llmwiki/frontend
+    newTag: "0.1.0"
 
 configMapGenerator:
   # PostgreSQL 首次初始化时执行 /docker-entrypoint-initdb.d/schema.sql

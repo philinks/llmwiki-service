@@ -34,15 +34,15 @@ spec:
             app.kubernetes.io/name: llmwiki-briefing
         spec:
           restartPolicy: Never
-          imagePullSecrets:
-            - name: harbor-registry-https
+          # 镜像若放在私有仓库，需在此补 imagePullSecrets（创建方式见 deploy/k8s/02-secret.yaml 头部说明）
           securityContext:
             runAsNonRoot: true
             runAsUser: 1000
             fsGroup: 1000
           containers:
             - name: briefing
-              image: 192.168.2.78:30443/llmwiki/backend:0.1.0
+              # 镜像名/仓库/标签统一在根目录 kustomization.yaml 的 images 段配置
+              image: llmwiki/backend:0.1.0
               # 必须 Always：复用同一 tag 反复覆盖推送时，节点缓存会导致新旧内容不一致，详见 40-frontend.yaml
               imagePullPolicy: Always
               command: ["node", "dist/worker/briefing.js", "--all"]
@@ -61,17 +61,20 @@ spec:
                     secretKeyRef:
                       name: llmwiki-secret
                       key: LLM_API_KEY
-                # 钉钉自定义机器人（加签方式）：webhook 含 access_token，secret 是 SEC 开头的密钥
+                # 钉钉自定义机器人（加签方式）：webhook 含 access_token，secret 是 SEC 开头的密钥。
+                # optional: 未配置时 briefing 会跳过推送并正常退出，不影响其它任务。
                 - name: DINGTALK_WEBHOOK
                   valueFrom:
                     secretKeyRef:
                       name: llmwiki-secret
                       key: DINGTALK_WEBHOOK
+                      optional: true
                 - name: DINGTALK_SECRET
                   valueFrom:
                     secretKeyRef:
                       name: llmwiki-secret
                       key: DINGTALK_SECRET
+                      optional: true
               volumeMounts:
                 # 只需要 llm-config.yaml（LLM 连接信息），不挂 /data：本任务不读磁盘文件
                 - name: config

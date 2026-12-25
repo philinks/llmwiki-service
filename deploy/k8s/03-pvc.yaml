@@ -1,9 +1,8 @@
 # raw/ 与 wiki/ 共用同一 RWX 卷：API 上传原始文件、Worker 读取它并写回 wiki 页面，
 # 两者可能被调度到不同节点，所以必须 ReadWriteMany。
-# 集群里可用的 RWX 供给方是 juicefs-sc（csi.juicefs.com），其余 local-path / standard 都是 RWO。
-#
-# 这里存的是"大文件、弱一致性"数据（原始文档 + Markdown 页面），适合 JuiceFS；
-# 数据库（强 fsync 语义）不放在这里，见 04-pv-postgres.yaml。
+# 下面的 storageClassName 是示例（JuiceFS CSI）；请替换成你集群里支持 RWX 的 StorageClass，
+# 例如 NFS / CephFS / EFS 等。单节点集群可以退化为 ReadWriteOnce，但 api 与 worker
+# 必须调度到同一节点。
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

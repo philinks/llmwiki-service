@@ -339,7 +339,10 @@ async function main(): Promise<void> {
 
   const cfg = getConfig().notify;
   if (!cfg.dingtalkWebhook) {
-    throw new Error('未配置 DINGTALK_WEBHOOK（Secret llmwiki-secret 里的键），无法推送');
+    // 开源/单机部署默认没有钉钉机器人：静默跳过（退出码 0），避免每天产生一条失败 Job。
+    log.warn('DINGTALK_WEBHOOK 未配置，跳过本次推送（可用 --dry-run 预览内容）');
+    process.stdout.write('[briefing] 未配置 DINGTALK_WEBHOOK，跳过推送\n');
+    return;
   }
   await sendDingTalk(cfg.dingtalkWebhook, cfg.dingtalkSecret, title, text);
   log.info('briefing sent', { date, sources: sourceCount, pages: pageCount, bytes: byteLen(text) });

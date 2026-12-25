@@ -5,19 +5,19 @@ kind: ConfigMap
 metadata:
   name: llmwiki-config
 data:
-  # ---- LLM：复用集群内已部署的 OpenAI 兼容推理服务 ----
-  # 实测服务：acc-nms-inference/qwen38-27c-lb（vLLM 0.25.1，模型 Qwen3.8-27B，max_model_len=242144）。
-  # 注意该模型是「推理模型」：会先流式输出思考过程再输出正文，因此：
-  #   - 客户端必须走流式（本服务所有 LLM 调用均为流式），非流式请求在思考期收不到任何字节，
-  #     会被 undici 默认 bodyTimeout(300s) 掐断，报出误导性的 "fetch failed"；
+  # ---- LLM：任意 OpenAI 兼容推理服务（vLLM / TGI / SGLang / OpenAI 均可） ----
+  # base_url 与 chat_model 请替换成你自己的服务；也可以用环境变量 LLM_BASE_URL /
+  # LLM_CHAT_MODEL / LLM_INGEST_MODEL / LLM_API_KEY 覆盖（优先级高于本文件）。
+  # 如果模型是「推理模型」（先流式输出思考过程，再输出正文），注意：
+  #   - 客户端必须走流式；非流式请求在思考期收不到任何字节，会被 undici 默认 bodyTimeout(300s) 掐断，
+  #     报出误导性的 "fetch failed"；
   #   - max_tokens 要留足，思考过程同样消耗输出预算；timeout_sec 覆盖单步最长耗时。
-  #     实测解码吞吐约 35 tok/s：整篇生成（旧方案）32768 tokens 需 ~936s，超过原来的 900s 而必然超时；
-  #     现已改为「一次生成一页」（max_tokens 12288，单页约 350s），此处 timeout_sec 留 1800s 作为上限兜底。
+  #     本服务已改为「一次生成一页」控制单步耗时，timeout_sec 默认留 1800s 作为上限兜底。
   llm-config.yaml: |
     provider: openai-compat
-    base_url: http://qwen38-27c-lb.acc-nms-inference.svc.cluster.local/v1
-    chat_model: Qwen3.8-27B
-    ingest_model: Qwen3.8-27B   # 可单独路由到更便宜的模型
+    base_url: http://your-llm-host:8000/v1
+    chat_model: your-model
+    ingest_model: your-model     # 可单独路由到更便宜的模型
     stream: true                 # 必须保持 true，理由见上
     timeout_sec: 1800
     max_tokens: 32768
@@ -43,7 +43,8 @@ data:
     mode: keyword+graph
     vector: false
 
-  # ---- API：内网无鉴权 ----
+  # ---- API ----
+  # 默认不鉴权（适合内网/本机）。若要暴露到公网，请在前置网关加认证，或自行扩展 api.auth。
   api: |
     port: 8080
     auth: none

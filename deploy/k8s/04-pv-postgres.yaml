@@ -27,10 +27,9 @@ spec:
   # 空字符串表示"不走动态供给"，只参与静态绑定
   storageClassName: ""
   # claimRef 把该 PV 预留给唯一的 PVC。
-  # 不加会有一个真实的竞态：集群里已存在 3 个 Pending 的 PVC（kubeflow-user 下
-  # create-test-workspace / tensorflownote-workspace / test004），它们都是"sc 为空 + RWO + 3~5Gi"，
-  # 与本 PV（sc 为空 + RWO + 50Gi）完全匹配，PV 控制器可能把它绑给其中任意一个，
-  # 结果我们的 PVC 反而一直 Pending。claimRef 让绑定变成确定性的。
+  # 不加会有一个真实的竞态：集群里若存在其它「sc 为空 + RWO」的 Pending PVC，
+  # PV 控制器可能把它绑给其中任意一个，结果我们的 PVC 反而一直 Pending。
+  # claimRef 让绑定变成确定性的。
   claimRef:
     namespace: llmwiki
     name: llmwiki-postgres-data
@@ -41,8 +40,8 @@ spec:
             - key: kubernetes.io/hostname
               operator: In
               values:
-                # 换节点只改这一行（目录必须与该节点对应）
-                - lab308-super-server2
+                # 改成你自己的节点名（kubectl get nodes 查看）；hostPath 目录必须与该节点对应
+                - your-node-name
   hostPath:
     path: /data/llmwiki/postgres
     type: DirectoryOrCreate      # 目录不存在时自动创建，省掉节点上手工 mkdir 的步骤

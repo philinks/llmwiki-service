@@ -1,0 +1,131 @@
+# 单机部署：PostgreSQL + API + Ingest Worker + 前端（Nginx）
+#
+# 目标：一台电脑装好 Docker 后，三条命令即可跑起来，不依赖 Kubernetes / JuiceFS / 对象存储。
+#   cp .env.example .env      # 改一下 LLM_BASE_URL、POSTGRES_PASSWORD
+#   docker compose up -d --build
+#   浏览器打开 http://localhost:8080
+#
+# 说明：
+#   - api 与 worker 用同一个后端镜像，只是入口命令不同（worker 负责串行消费 ingest 队列）；
+#   - raw / wiki / schema 三处数据放在同一个命名卷 llmwiki-data，api 与 worker 共享；
+#   - 前端容器里的 Nginx 会把 /api 反代到服务名 api-svc（与 k8s 里的 Service 同名），
+#     所以 nginx.conf 不需要为单机版做任何改动；
+#   - worker 建议保持单实例。队列本身用 FOR UPDATE SKIP LOCKED，可安全多副本，
+#     但多个 worker 同时改写同一个 wiki 目录容易产生覆盖，单机部署不要 --scale worker。
+
+name: llmwiki
+
+# api / worker 共用的一段配置
+x-backend: &backend
+  build:
+    context: ./backend
+    args:
+      # 国内网络可换成镜像加速地址，例如 m.daocloud.io/docker.io/library/node:22-alpine
+      NODE_IMAGE: ${NODE_IMAGE:-node:22-alpine}
+  image: ${BACKEND_IMAGE:-llmwiki-backend:0.1.0}
+  environment:
+    NODE_ENV: production
+    # 不挂 CONFIG_DIR，全部配置走环境变量；storage 默认落在 /data 下
+    STORAGE_ROOT: /data
+    PORT: "8080"
+    DB_DSN: "postgres://llmwiki:${POSTGRES_PASSWORD:?请在 .env 里设置 POSTGRES_PASSWORD}@postgres:5432/llmwiki"
+    LLM_BASE_URL: "${LLM_BASE_URL:-http://host.docker.internal:8000/v1}"
+    LLM_API_KEY: "${LLM_API_KEY:-}"
+    LLM_CHAT_MODEL: "${LLM_CHAT_MODEL:-your-model}"
+    # 留空时自动沿用 LLM_CHAT_MODEL
+    LLM_INGEST_MODEL: "${LLM_INGEST_MODEL:-}"
+    LLM_TIMEOUT_SEC: "${LLM_TIMEOUT_SEC:-1800}"
+    LLM_MAX_TOKENS: "${LLM_MAX_TOKENS:-32768}"
+  volumes:
+    - llmwiki-data:/data
+  depends_on:
+    init-data:
+      condition: service_completed_successfully
+    postgres:
+      condition: service_healthy
+  restart: unless-stopped
+
+services:
+  # 一次性初始化命名卷的属主：后端镜像以 node(1000) 运行，命名卷默认属于 root
+  init-data:
+    image: ${ALPINE_IMAGE:-alpine:3.20}
+    command:
+      - sh
+      - -c
+      - >-
+        mkdir -p /data/raw/sources /data/wiki /data/schema &&
+        chown 1000:1000 /data /data/raw /data/raw/sources /data/wiki /data/schema
+    volumes:
+      - llmwiki-data:/data
+    restart: "no"
+
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    environment:
+      POSTGRES_DB: llmwiki
+      POSTGRES_USER: llmwiki
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 里设置 POSTGRES_PASSWORD}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # 仅在数据目录为空的首次初始化时执行（建表 + 默认领域）
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    # 只绑定 127.0.0.1，方便本机跑 dev 时直连；不对外网暴露数据库
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U llmwiki -d llmwiki"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  api-svc:
+    <<: *backend
+    command: ["node", "dist/api/index.js"]
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8080/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  worker:
+    <<: *backend
+    command: ["node", "dist/worker/index.js"]
+    # 给正在执行的 ingest 留出收尾时间
+    stop_grace_period: 120s
+    healthcheck:
+      test: ["CMD", "node", "dist/worker/probe.js"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NODE_IMAGE: ${NODE_IMAGE:-node:22-alpine}
+        NGINX_IMAGE: ${NGINX_IMAGE:-nginx:1.27-alpine}
+    image: ${FRONTEND_IMAGE:-llmwiki-frontend:0.1.0}
+    ports:
+      - "${LLMWIKI_PORT:-8080}:80"
+    depends_on:
+      api-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  # 原始文件 + 生成的 wiki 页面 + schema，全部落在这里
+  llmwiki-data:
+  postgres-data:
